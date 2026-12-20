@@ -45,6 +45,22 @@ bin\DartScape.Client.exe --at "3234,3237"
 Сервер запускать **отдельно от оболочки** (`Invoke-CimMethod Win32_Process Create`),
 иначе он умирает вместе с сессией и это выглядит как «сервер упал».
 
+## Завершение работы (обязательно, каждый раз)
+
+После того как код готов, но перед отчётом пользователю:
+
+1. **Коммит** — сам, без напоминаний. Осмысленное сообщение.
+2. **Пуш** — `git push origin master`.
+3. **Свежие артефакты** — `dotnet build DartScape.slnx -c Release` и
+   `powershell -NoProfile -ExecutionPolicy Bypass -File tools\package.ps1 -Configuration Release`
+   (→ `artifacts\dist\server`, `client`, `dartscape-*.zip`). Старые не годятся.
+4. **Сервер оставить живым** — запуск detached (`Invoke-CimMethod Win32_Process Create`),
+   проверить порты 43594–43597 и что `https://rune.dartpower.xyz/` отвечает 200.
+   Пересборка `bin/` делается только через `build.ps1 -SkipTests -StopRunning` с
+   последующим перезапуском сервера.
+5. **Отчёт**: что сделано, чем проверено, что осталось — и что можно тестировать.
+   Дальше ждать команды пользователя.
+
 ## Дисциплина субагентов
 
 * **Модель указывать явно всегда** — и для `general`, и для `explore`. Лестница:
