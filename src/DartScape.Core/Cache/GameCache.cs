@@ -17,7 +17,7 @@ namespace DartScape.Core.Cache
     /// </para>
     /// <para>
     /// Opening is best-effort. A missing or unreadable cache leaves the properties empty rather
-    /// than throwing, because the game can still run on procedural terrain вЂ” it just does not
+    /// than throwing, because the game can still run on procedural terrain — it just does not
     /// look like RuneScape.
     /// </para>
     /// </remarks>
@@ -27,15 +27,26 @@ namespace DartScape.Core.Cache
         private const int MapStore = 4;
 
         private readonly FileStore _store;
-        private readonly Dictionary<int, Landscape> _regions = new Dictionary<int, Landscape>(64);
+        private readonly Dictionary<long, Landscape> _regions = new Dictionary<long, Landscape>(64);
         private readonly object _sync = new object();
 
         // Fast path for the last region asked for. The renderer resolves a region several
         // thousand times per frame (four corners per tile, plus the minimap), and taking a lock
-        // for each of those is measurable. A stale read here is harmless: the worst case is a
-        // redundant decompress, never a wrong answer.
-        private volatile Landscape _lastRegion;
-        private volatile int _lastRegionKey = -1;
+        // for each of those is measurable. An immutable pair in a single volatile field keeps a
+        // concurrent reader from pairing the new key with the previous region.
+        private sealed class RegionCacheEntry
+        {
+            public readonly long Key;
+            public readonly Landscape Region;
+
+            public RegionCacheEntry(long key, Landscape region)
+            {
+                Key = key;
+                Region = region;
+            }
+        }
+
+        private volatile RegionCacheEntry _lastRegion;
 
         /// <summary>Region table, empty when the cache could not be read.</summary>
         public MapIndex Map { get; private set; }
@@ -77,19 +88,37 @@ namespace DartScape.Core.Cache
         }
 
         /// <summary>
-        /// Reads the config archive: <c>map_index</c>, <c>flo.dat</c> and <c>loc.dat</c>.
+        /// Reads the config tables: <c>map_index</c>, <c>flo.dat</c> and <c>loc.dat</c>.
         /// </summary>
         /// <remarks>
-        /// All three sit inside a named archive in store 0, and the archive is addressed by a
-        /// hash of the file name rather than by position. The store-0 slot holding it is not
-        /// fixed across cache revisions, so every archive is probed instead of assuming one.
+        /// <para>
+        /// Each table sits inside a named archive in store 0, and the archive is addressed by a
+        /// hash of its file name rather than by position. The store-0 slot holding a given table
+        /// is not fixed across cache revisions, so every archive is probed instead of assuming
+        /// one — and in this cache the tables are <em>not all in the same archive</em>: the
+        /// landscape table lives in one slot and the floor and object tables in another.
+        /// </para>
+        /// <para>
+        /// That is why the loop must run to the end of the store rather than stopping at the
+        /// first archive that yields something. Stopping early looks harmless and silently costs
+        /// the whole world map: the first archive provides floors and objects, the loop exits,
+        /// and <c>map_index</c> is never read, so the game falls back to procedural terrain with
+        /// no error anywhere. Each table is therefore filled once — the first successful parse of
+        /// that table wins — and the loop continues until all three are found.
+        /// </para>
         /// </remarks>
         private void LoadConfigs()
         {
             int count = _store.GetFileCount(ConfigStore);
 
+            bool haveMap = false;
+            bool haveFloors = false;
+            bool haveObjects = false;
+
             for (int slot = 0; slot < count; slot++)
             {
+                if (haveMap && haveFloors && haveObjects) break;
+
                 byte[] payload = _store.Read(ConfigStore, slot);
                 if (payload == null || payload.Length < 16) continue;
 
@@ -104,22 +133,77 @@ namespace DartScape.Core.Cache
                     continue;
                 }
 
-                if (archive.Count == 0) continue;
+                if (archive == null || archive.Count == 0) continue;
 
-                byte[] mapIndex = GetFromArchive(archive, "map_index");
-                if (mapIndex != null) Map = MapIndex.Parse(mapIndex);
-
-                byte[] floors = GetFromArchive(archive, "flo.dat");
-                if (floors != null) Floors = FloorDefinitionSet.Parse(floors);
-
-                byte[] locIndex = GetFromArchive(archive, "loc.idx");
-                byte[] locData = GetFromArchive(archive, "loc.dat");
-
-                if (locIndex != null && locData != null)
+                if (!haveMap)
                 {
-                    Objects = ObjectDefinitionSet.Parse(locIndex, locData);
+                    byte[] mapIndex = GetFromArchive(archive, "map_index");
+
+                    if (mapIndex != null)
+                    {
+                        try
+                        {
+                            MapIndex parsed = MapIndex.Parse(mapIndex);
+
+                            if (parsed != null && parsed.Count > 0)
+                            {
+                                Map = parsed;
+                                haveMap = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warning("Cache", "map_index is malformed: {0}", ex.Message);
+                        }
+                    }
                 }
 
+                if (!haveFloors)
+                {
+                    byte[] floors = GetFromArchive(archive, "flo.dat");
+
+                    if (floors != null)
+                    {
+                        try
+                        {
+                            FloorDefinitionSet parsed = FloorDefinitionSet.Parse(floors);
+
+                            if (parsed != null && parsed.Count > 0)
+                            {
+                                Floors = parsed;
+                                haveFloors = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warning("Cache", "flo.dat is malformed: {0}", ex.Message);
+                        }
+                    }
+                }
+
+                if (!haveObjects)
+                {
+                    byte[] locIndex = GetFromArchive(archive, "loc.idx");
+                    byte[] locData = GetFromArchive(archive, "loc.dat");
+
+                    if (locIndex != null && locData != null)
+                    {
+                        try
+                        {
+                            ObjectDefinitionSet parsed = ObjectDefinitionSet.Parse(locIndex, locData);
+
+                            if (parsed != null && parsed.Count > 0)
+                            {
+                                Objects = parsed;
+                                haveObjects = true;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warning("Cache", "loc.idx/loc.dat is malformed: {0}", ex.Message);
+                        }
+                    }
+                }
             }
 
             Log.Info("Cache", "Map regions: {0}, floors: {1}, objects: {2}.",
@@ -163,21 +247,20 @@ namespace DartScape.Core.Cache
         /// </remarks>
         public Landscape TryGetRegion(int regionX, int regionY)
         {
-            int key = (regionX << 8) | (regionY & 0xFF);
+            // Unambiguous key: unlike the old (regionX << 8) | (regionY & 0xFF), a negative
+            // regionY cannot alias a real region row 255. Region coordinates are small, but
+            // WorldMap.RegionOf uses a signed shift, so negative coordinates do occur.
+            long key = ((long)regionX << 32) | (uint)regionY;
 
-            if (key == _lastRegionKey)
-            {
-                Landscape fast = _lastRegion;
-                if (fast != null) return fast;
-            }
+            RegionCacheEntry last = _lastRegion;
+            if (last != null && last.Key == key) return last.Region;
 
             lock (_sync)
             {
                 Landscape cached;
                 if (_regions.TryGetValue(key, out cached))
                 {
-                    _lastRegionKey = key;
-                    _lastRegion = cached;
+                    _lastRegion = new RegionCacheEntry(key, cached);
                     return cached;
                 }
             }
@@ -202,14 +285,12 @@ namespace DartScape.Core.Cache
                 {
                     _regions.Clear();
                     _lastRegion = null;
-                    _lastRegionKey = -1;
                 }
 
                 _regions[key] = landscape;
             }
 
-            _lastRegionKey = key;
-            _lastRegion = landscape;
+            _lastRegion = new RegionCacheEntry(key, landscape);
 
             return landscape;
         }
@@ -221,7 +302,6 @@ namespace DartScape.Core.Cache
             {
                 _regions.Clear();
                 _lastRegion = null;
-                _lastRegionKey = -1;
             }
         }
 

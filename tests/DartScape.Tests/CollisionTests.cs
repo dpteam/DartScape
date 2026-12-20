@@ -112,6 +112,41 @@ namespace DartScape.Tests
                     "diagonal past a blocked orthogonal neighbour");
             });
 
+            Harness.Test("diagonal destination masks include the two adjacent direction bits", () =>
+            {
+                // Client.cs doWalkTo uses 0x12801e0 (NE), 0x1280138 (NW), 0x1280183 (SE) and
+                // 0x128010e (SW): base | diagonal | the two adjacent direction bits. A tile with
+                // just one of those adjacent bits set must refuse the diagonal step. MarkSolid
+                // cannot test this because it sets every direction bit at once.
+                int[][] cases =
+                {
+                    new[] { 1, 1, CollisionMap.BlockMoveNorth, CollisionMap.BlockMoveNorthEast, CollisionMap.BlockMoveEast },
+                    new[] { -1, 1, CollisionMap.BlockMoveNorth, CollisionMap.BlockMoveNorthWest, CollisionMap.BlockMoveWest },
+                    new[] { 1, -1, CollisionMap.BlockMoveSouthEast, CollisionMap.BlockMoveSouth, CollisionMap.BlockMoveEast },
+                    new[] { -1, -1, CollisionMap.BlockMoveSouthWest, CollisionMap.BlockMoveSouth, CollisionMap.BlockMoveWest }
+                };
+
+                foreach (int[] c in cases)
+                {
+                    int dx = c[0];
+                    int dy = c[1];
+
+                    for (int i = 2; i < c.Length; i++)
+                    {
+                        CollisionMap map = EmptyMap();
+                        map.AddFlags(3210 + dx, 3210 + dy, c[i]);
+
+                        Harness.False(map.CanStep(3210, 3210, 3210 + dx, 3210 + dy),
+                            "direction bit 0x" + c[i].ToString("X") + " on destination (" + dx + "," + dy + ")");
+                    }
+
+                    // The step is allowed when the destination has none of those bits.
+                    CollisionMap open = EmptyMap();
+                    Harness.True(open.CanStep(3210, 3210, 3210 + dx, 3210 + dy),
+                        "open diagonal (" + dx + "," + dy + ")");
+                }
+            });
+
             Harness.Test("a diagonal step into a blocked tile is refused", () =>
             {
                 CollisionMap map = EmptyMap();
@@ -160,6 +195,24 @@ namespace DartScape.Tests
                 Harness.True(map.ReachedFacingObject(3210, 3209, 3210, 3210, 2, 2, 0), "south of it");
                 Harness.True(map.ReachedFacingObject(3211, 3212, 3210, 3210, 2, 2, 0), "north of it");
                 Harness.False(map.ReachedFacingObject(3208, 3210, 3210, 3210, 2, 2, 0), "two tiles west");
+            });
+
+            Harness.Test("reached-facing-object uses the object's face bit order for surroundings", () =>
+            {
+                // CollisionMap.cs reachedFacingObject tests surroundings with 8 (west), 2 (east),
+                // 4 (south) and 1 (north). Those are face bits, not the BlockMove* masks.
+                CollisionMap map = EmptyMap();
+
+                Harness.False(map.ReachedFacingObject(3209, 3210, 3210, 3210, 2, 2, 8), "west side refused by bit 8");
+                Harness.False(map.ReachedFacingObject(3212, 3210, 3210, 3210, 2, 2, 2), "east side refused by bit 2");
+                Harness.False(map.ReachedFacingObject(3210, 3209, 3210, 3210, 2, 2, 4), "south side refused by bit 4");
+                Harness.False(map.ReachedFacingObject(3210, 3212, 3210, 3210, 2, 2, 1), "north side refused by bit 1");
+
+                // The old implementation used BlockMoveEast (0x80) for the east side; an
+                // unrelated face bit must not block it.
+                Harness.True(map.ReachedFacingObject(3212, 3210, 3210, 3210, 2, 2, 0x80), "east side ignores bit 0x80");
+                Harness.True(map.ReachedFacingObject(3210, 3209, 3210, 3210, 2, 2, 0x02), "south side ignores bit 2");
+                Harness.True(map.ReachedFacingObject(3210, 3212, 3210, 3210, 2, 2, 0x04), "north side ignores bit 4");
             });
         }
 
@@ -254,33 +307,125 @@ namespace DartScape.Tests
                 Harness.True(distance <= 2, "stops near the target, got distance " + distance);
             });
 
-            Harness.Test("the path is capped at the original's maximum", () =>
+            Harness.Test("a long straight path is returned per tile without a tile cap", () =>
             {
                 var finder = new PathFinder(EmptyMap());
 
                 List<Position> path = finder.Find(new Position(3210, 3210, 0), new Position(3210, 3290, 0));
 
-                Harness.True(path.Count <= PathFinder.MaxPathLength,
-                    "capped at " + PathFinder.MaxPathLength + ", got " + path.Count);
+                Harness.Equal(80, path.Count, "all 80 tiles");
+                Harness.True(path[path.Count - 1] == new Position(3210, 3290, 0), "ends at the destination");
+            });
+
+            Harness.Test("a 30-tile straight path collapses to one waypoint at the destination", () =>
+            {
+                // The reference caps corner waypoints at 25, not tiles. A straight run of any
+                // length collapses to the destination alone, so the walk packet carries it in
+                // full instead of stopping at tile 25.
+                var finder = new PathFinder(EmptyMap());
+                Position from = new Position(3210, 3210, 0);
+                Position destination = new Position(3240, 3210, 0);
+
+                List<Position> path = finder.Find(from, destination);
+                Harness.Equal(30, path.Count, "full per-tile path");
+
+                List<Position> waypoints = PathFinder.CollapseWaypoints(from, path);
+                Harness.Equal(1, waypoints.Count, "one corner waypoint");
+                Harness.True(waypoints[0] == destination, "the waypoint is the full destination");
+            });
+
+            Harness.Test("collapsed waypoints keep corners and cap at 25", () =>
+            {
+                // A staircase path E,N,E,N,... has a corner at every tile, so the cap applies.
+                Position from = new Position(3210, 3210, 0);
+                var path = new List<Position>();
+                int x = 3210;
+                int y = 3210;
+
+                for (int i = 0; i < 40; i++)
+                {
+                    if ((i & 1) == 0) x++;
+                    else y++;
+                    path.Add(new Position(x, y, 0));
+                }
+
+                List<Position> waypoints = PathFinder.CollapseWaypoints(from, path);
+                Harness.Equal(PathFinder.MaxPathLength, waypoints.Count, "capped at 25 corner waypoints");
+
+                // The retained part starts at the player's end, matching the reference's
+                // maxPathSize cap on the backtrack queue.
+                Harness.True(waypoints[0].ChebyshevDistance(from) == 1,
+                    "the first waypoint is next to the player, got " + waypoints[0]);
             });
 
             Harness.Test("a path longer than the cap still starts next to the player", () =>
             {
-                // The cap truncates the path at the far end. Truncating at the near end instead
-                // leaves a gap between the player and the first waypoint, which teleports them —
-                // silently, because every remaining pair of waypoints is still adjacent.
+                // Truncating at the near end would leave a gap between the player and the first
+                // waypoint, which teleports them — silently, because every remaining pair of
+                // waypoints is still adjacent.
                 var finder = new PathFinder(EmptyMap());
 
                 List<Position> path = finder.Find(new Position(3210, 3210, 0), new Position(3250, 3210, 0));
 
-                Harness.Equal(PathFinder.MaxPathLength, path.Count, "capped at 25");
-
                 Position first = path[0];
                 Harness.True(first.ChebyshevDistance(new Position(3210, 3210, 0)) == 1,
                     "the first waypoint is adjacent to the player, got " + first);
+            });
 
-                Harness.True(path[path.Count - 1] != new Position(3250, 3210, 0),
-                    "the cap stops the path short");
+            Harness.Test("expansion order prefers west before north for equal-length paths", () =>
+            {
+                // With the direct north-west diagonal blocked, the two 2-step paths to
+                // (3209, 3211) are W+N and N+W. Client.cs doWalkTo expands W before N, so the
+                // first step must be west. The old N,E,S,W order produced the north step first.
+                var map = EmptyMap();
+                map.AddFlags(3209, 3211, CollisionMap.BlockMoveNorthWest);
+
+                var finder = new PathFinder(map);
+                List<Position> path = finder.Find(new Position(3210, 3210, 0), new Position(3209, 3211, 0));
+
+                Harness.Equal(2, path.Count, "two steps");
+                Harness.True(path[0] == new Position(3209, 3210, 0),
+                    "first step is west, got " + path[0]);
+                Harness.True(path[1] == new Position(3209, 3211, 0), "then north");
+            });
+
+            Harness.Test("an already adjacent target produces an empty path, not a walk around", () =>
+            {
+                var finder = new PathFinder(EmptyMap());
+                Position from = new Position(3209, 3210, 0);
+                Position target = new Position(3210, 3210, 0);
+
+                List<Position> path = finder.FindAdjacent(from, target, 1, 1);
+
+                Harness.Equal(0, path.Count, "already adjacent, so no steps");
+                Harness.False(finder.LastTargetUnreachable, "the target was reached (at the origin)");
+            });
+
+            Harness.Test("the unreachable fallback stops at the closest tile and does not oscillate", () =>
+            {
+                var map = EmptyMap();
+
+                // Box the target in completely.
+                map.MarkSolid(3219, 3220);
+                map.MarkSolid(3221, 3220);
+                map.MarkSolid(3220, 3219);
+                map.MarkSolid(3220, 3221);
+
+                var finder = new PathFinder(map);
+                Position target = new Position(3220, 3220, 0);
+
+                List<Position> first = finder.Find(new Position(3210, 3220, 0), target);
+                Harness.True(first.Count > 0, "walks as far as it can");
+                Harness.True(finder.LastTargetUnreachable, "reports that it stopped short");
+
+                Position stop = first[first.Count - 1];
+                List<Position> second = finder.Find(stop, target);
+
+                // Now standing on the closest reachable tile, the fallback scans the 3x3 around
+                // the target, selects the origin (distance 0), and returns no steps. Skipping
+                // the origin made it pick another tile and the caller re-path forever.
+                Harness.Equal(0, second.Count, "no steps once at the closest tile");
+                Harness.True(finder.LastTargetUnreachable, "still unreachable");
             });
 
             Harness.Test("walking to the current tile produces nothing", () =>

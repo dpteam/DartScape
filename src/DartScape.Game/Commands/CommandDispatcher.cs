@@ -290,8 +290,24 @@ namespace DartScape.Game.Commands
                 return;
             }
 
-            Npc npc = world.SpawnNpc(npcId, player.Position.Translate(1, 0));
-            result.Add(npc == null ? "Could not spawn that NPC." : "Spawned " + def.Name + ".");
+            // Find a free, standable adjacent tile rather than dropping the NPC blindly on
+            // the tile to the east, which may be a wall, water or another entity.
+            int[][] offsets =
+            {
+                new[] { 1, 0 }, new[] { -1, 0 }, new[] { 0, 1 }, new[] { 0, -1 },
+                new[] { 1, 1 }, new[] { 1, -1 }, new[] { -1, 1 }, new[] { -1, -1 }
+            };
+
+            Npc npc = null;
+            for (int i = 0; i < offsets.Length && npc == null; i++)
+            {
+                Position where = player.Position.Translate(offsets[i][0], offsets[i][1]);
+                if (!world.CanStand(where)) continue;
+                if (world.NpcAt(where) != null) continue;
+                npc = world.SpawnNpc(npcId, where);
+            }
+
+            result.Add(npc == null ? "Could not spawn that NPC; no free adjacent tile." : "Spawned " + def.Name + ".");
         }
 
         private static void Tele(World world, Player player, string[] args, Result result)
@@ -401,7 +417,17 @@ namespace DartScape.Game.Commands
 
             player.Experience[skill] = Skills.ExperienceAt(level);
             player.RecalculateLevels();
-            player.CurrentLevel[skill] = level;
+            if (skill == Skills.Hitpoints)
+            {
+                // Hitpoints is authoritative and its setter mirrors CurrentLevel; changing
+                // the hitpoints level must keep both at the new maximum.
+                player.MaxHitpoints = player.BaseLevel[Skills.Hitpoints];
+                player.Hitpoints = player.MaxHitpoints;
+            }
+            else
+            {
+                player.CurrentLevel[skill] = level;
+            }
             world.SendSkills(player);
 
             result.Add(Skills.Names[skill] + " set to " + level + ".");

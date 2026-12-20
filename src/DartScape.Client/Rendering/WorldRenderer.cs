@@ -666,12 +666,15 @@ namespace DartScape.Client.Rendering
                 for (int dx = -radius; dx <= radius; dx++)
                 {
                     // The minimap rotates with the camera, so up on the map is always where
-                    // the player is looking.
+                    // the player is looking. Rotate the offset relative to the player, not the
+                    // player's world position: unrotating MyX + offset moved the map's centre
+                    // to Unrotate(My) and left the player on the wrong tile whenever the
+                    // camera was rotated.
                     double wx, wy;
-                    IsoProjection.Unrotate(world.MyX + dx, world.MyY + dy, world.CameraRotation, out wx, out wy);
+                    IsoProjection.Unrotate(dx, dy, world.CameraRotation, out wx, out wy);
 
-                    int tileX = (int)Math.Round(wx);
-                    int tileY = (int)Math.Round(wy);
+                    int tileX = world.MyX + (int)Math.Round(wx);
+                    int tileY = world.MyY + (int)Math.Round(wy);
 
                     // The minimap is drawn from the same terrain the world is, so it shows the
                     // real coastline and the real paths. Inventing a separate palette here is
@@ -683,17 +686,21 @@ namespace DartScape.Client.Rendering
                 }
             }
 
-            // NPCs.
+            // NPCs. The dots must go through the same rotation as the terrain: the terrain
+            // maps a map offset back to world space with Unrotate, so a world offset maps to
+            // the screen with the inverse (Rotate). Raw dx/dy put every dot in the wrong place
+            // whenever CameraRotation was non-zero.
             for (int i = 0; i < world.Npcs.Length; i++)
             {
                 ClientNpc npc = world.Npcs[i];
                 if (npc == null || npc.Plane != world.MyPlane) continue;
 
-                int dx = npc.X - world.MyX;
-                int dy = npc.Y - world.MyY;
-                if (Math.Abs(dx) > radius || Math.Abs(dy) > radius) continue;
+                int mapDx, mapDy;
+                RotateForMinimap(npc.X - world.MyX, npc.Y - world.MyY, world.CameraRotation,
+                    out mapDx, out mapDy);
+                if (Math.Abs(mapDx) > radius || Math.Abs(mapDy) > radius) continue;
 
-                target.FillRect(x + centre + dx * pixelsPerTile - 1, y + centre + dy * pixelsPerTile - 1,
+                target.FillRect(x + centre + mapDx * pixelsPerTile - 1, y + centre + mapDy * pixelsPerTile - 1,
                     3, 3, npc.CombatLevel > 0 ? Framebuffer.Rgb(222, 84, 62) : Framebuffer.Rgb(200, 200, 92));
             }
 
@@ -703,11 +710,12 @@ namespace DartScape.Client.Rendering
                 ClientPlayer player = world.Players[i];
                 if (player == null || player.IsLocal || player.Plane != world.MyPlane) continue;
 
-                int dx = player.X - world.MyX;
-                int dy = player.Y - world.MyY;
-                if (Math.Abs(dx) > radius || Math.Abs(dy) > radius) continue;
+                int mapDx, mapDy;
+                RotateForMinimap(player.X - world.MyX, player.Y - world.MyY, world.CameraRotation,
+                    out mapDx, out mapDy);
+                if (Math.Abs(mapDx) > radius || Math.Abs(mapDy) > radius) continue;
 
-                target.FillRect(x + centre + dx * pixelsPerTile - 1, y + centre + dy * pixelsPerTile - 1,
+                target.FillRect(x + centre + mapDx * pixelsPerTile - 1, y + centre + mapDy * pixelsPerTile - 1,
                     3, 3, Framebuffer.Rgb(92, 200, 255));
             }
 
@@ -727,6 +735,15 @@ namespace DartScape.Client.Rendering
                 12, unchecked((int)0xFFFFFFFF), FontRenderer.Size.Small);
 
             target.DrawRect(x, y, size, size, Framebuffer.Rgb(170, 160, 120));
+        }
+
+        /// <summary>Rotates a world-space offset into a minimap pixel-tile offset.</summary>
+        private static void RotateForMinimap(int worldDx, int worldDy, int rotation, out int mapDx, out int mapDy)
+        {
+            double rx, ry;
+            IsoProjection.Rotate(worldDx, worldDy, rotation, out rx, out ry);
+            mapDx = (int)Math.Round(rx);
+            mapDy = (int)Math.Round(ry);
         }
 
         /// <summary>A player or NPC paired with the interpolated position it is drawn at.</summary>

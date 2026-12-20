@@ -10,22 +10,18 @@
       3. Every DllImport target is on the allowlist of APIs that exist on XP.
       4. Any call to a post-XP API is inside a method that catches
          EntryPointNotFoundException or DllNotFoundException.
+      5. The source contains none of a small list of common post-4.0 APIs
+         and C# 6+ syntax patterns. This pass is a heuristic, not a real
+         .NET 4.0 API compatibility check.
 
     Exits non-zero when a violation is found, so CI fails loudly.
 #>
 [CmdletBinding()]
-param(
-    [string]$ArtifactsRoot
-)
 
 $ErrorActionPreference = 'Stop'
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDir '..'))
-
-if ([string]::IsNullOrEmpty($ArtifactsRoot)) {
-    $ArtifactsRoot = Join-Path $repoRoot 'artifacts'
-}
 
 # --- configuration ---------------------------------------------------------
 
@@ -77,9 +73,37 @@ function Test-PostXpGuard([string]$source) {
 }
 
 <#
+    Skips a quoted string literal. $i points at the opening quote; the return
+    value is the index just past the closing quote.
+#>
+function Skip-Quoted([string]$text, [int]$i, [bool]$verbatim) {
+    $n = $text.Length
+    $i++
+
+    while ($i -lt $n) {
+        if ($verbatim) {
+            if ($text[$i] -eq '"') {
+                if ($i + 1 -lt $n -and $text[$i + 1] -eq '"') { $i += 2; continue }
+                return $i + 1
+            }
+        }
+        else {
+            if ($text[$i] -eq '\') { $i += 2; continue }
+            if ($text[$i] -eq '"') { return $i + 1 }
+        }
+        $i++
+    }
+
+    return $i
+}
+
+<#
     Removes comments and string literals so that prose about an API is not
     mistaken for a call to it. This project documents its constraints in
     comments, so a naive text search flags every explanation.
+
+    An interpolated string keeps its opening "$" marker in the result so the
+    forbidden-pattern check can still detect it after the body is stripped.
 #>
 function Get-CodeOnly([string]$text) {
     $result = New-Object System.Text.StringBuilder $text.Length
@@ -104,14 +128,30 @@ function Get-CodeOnly([string]$text) {
             continue
         }
 
+        # Interpolated string prefixes: $", $@" and @$".
+        if ($c -eq '$' -and $next -eq '"') {
+            [void]$result.Append('$"')
+            $i = Skip-Quoted $text ($i + 1) $false
+            continue
+        }
+
+        if (($c -eq '$' -and $next -eq '@') -or ($c -eq '@' -and $next -eq '$')) {
+            if ($i + 2 -lt $n -and $text[$i + 2] -eq '"') {
+                [void]$result.Append('$"')
+                $i = Skip-Quoted $text ($i + 2) $true
+                continue
+            }
+        }
+
         # Regular string literal (with escapes).
         if ($c -eq '"') {
-            $i++
-            while ($i -lt $n) {
-                if ($text[$i] -eq '\') { $i += 2; continue }
-                if ($text[$i] -eq '"') { $i++; break }
-                $i++
-            }
+            $i = Skip-Quoted $text $i $false
+            continue
+        }
+
+        # Verbatim string literal @"...".
+        if ($c -eq '@' -and $next -eq '"') {
+            $i = Skip-Quoted $text ($i + 1) $true
             continue
         }
 
@@ -136,7 +176,6 @@ function Get-CodeOnly([string]$text) {
 # --- executables -----------------------------------------------------------
 
 Write-Host 'DartScape XP compatibility check'
-Write-Host ("  artifacts root: {0}" -f $ArtifactsRoot)
 Write-Host ''
 
 $exeFiles = @()
@@ -229,7 +268,7 @@ Write-Host ("  Checked {0} DllImport declarations across {1} source files." -f $
 # --- forbidden APIs --------------------------------------------------------
 
 Write-Host ''
-Write-Host '  Auditing for APIs missing from .NET Framework 4.0...'
+Write-Host '  Auditing for APIs missing from .NET Framework 4.0 (heuristic patterns)...'
 
 $forbidden = @(
     @{ Pattern = 'System\.Text\.Json';        Name = 'System.Text.Json (4.6+)' },

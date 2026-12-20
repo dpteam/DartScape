@@ -21,4 +21,9 @@
     <ProjectReference Include="..\DartScape.Game\DartScape.Game.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The test runner exercises the command-line parser and theme validation directly. -->
+    <InternalsVisibleTo Include="DartScape.Tests" />
+  </ItemGroup>
+
 </Project>

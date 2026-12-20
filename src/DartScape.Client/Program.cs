@@ -294,7 +294,7 @@ namespace DartScape.Client
         }
 
         /// <summary>Applies <c>--flag value</c> pairs over the config file.</summary>
-        private static void ApplyArguments(string[] args, ClientConfig config)
+        internal static void ApplyArguments(string[] args, ClientConfig config)
         {
             if (args == null) return;
 
@@ -336,6 +336,19 @@ namespace DartScape.Client
                         if (value != null) { config.CacheDir = value; i++; }
                         break;
 
+                    case "--theme":
+                        // Theme stays a choice of three; anything else is a config typo.
+                        if (value != null) { config.Theme = ClientConfig.NormaliseTheme(value); i++; }
+                        break;
+
+                    case "--sound":
+                        if (value != null) { bool b; if (TryParseFlag(value, out b)) config.SoundEnabled = b; i++; }
+                        break;
+
+                    case "--music":
+                        if (value != null) { bool b; if (TryParseFlag(value, out b)) config.MusicEnabled = b; i++; }
+                        break;
+
                     case "--width":
                         if (value != null) { int w; if (int.TryParse(value, out w)) config.Width = Math.Max(640, w); i++; }
                         break;
@@ -365,9 +378,14 @@ namespace DartScape.Client
                         break;
 
                     case "--smoke":
-                        // Used by CI: start, draw one frame, exit. Never opens a visible window
-                        // for longer than a moment.
-                        Environment.SetEnvironmentVariable("DARTSCAPE_SMOKE", "1");
+                        // Used by CI: draw one frame and exit 0. It is an alias of the offline
+                        // screenshot path; the old DARTSCAPE_SMOKE variable was read nowhere,
+                        // so the flag opened a normal window and hung.
+                        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DARTSCAPE_SHOT")))
+                        {
+                            Environment.SetEnvironmentVariable("DARTSCAPE_SHOT",
+                                Path.Combine(Path.GetTempPath(), "dartscape-smoke.png"));
+                        }
                         break;
 
                     case "--screenshot":
@@ -382,6 +400,25 @@ namespace DartScape.Client
                         break;
                 }
             }
+        }
+
+        /// <summary>Parses the <c>true</c>/<c>false</c>/<c>1</c>/<c>0</c> spellings the launcher uses.</summary>
+        private static bool TryParseFlag(string value, out bool result)
+        {
+            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+            {
+                result = true;
+                return true;
+            }
+
+            if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+            {
+                result = false;
+                return true;
+            }
+
+            result = false;
+            return false;
         }
     }
 }

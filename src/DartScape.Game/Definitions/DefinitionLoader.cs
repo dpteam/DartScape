@@ -54,16 +54,33 @@ namespace DartScape.Game.Definitions
         public string Description = "";
         public int Size = 1;
         public int CombatLevel;
-        public int Hitpoints = 10;
+
+        /// <summary>
+        /// Hitpoints, 0 when the cache did not supply them. The 317 cache has no hitpoints
+        /// opcode, so 0 is the "unset" sentinel and <see cref="ApplyDerivedNpcStats"/> derives
+        /// the value; a default of 10 made that derivation dead and gave every NPC 10 HP.
+        /// </summary>
+        public int Hitpoints;
+
         public int MaxHit;
         public int Attack;
         public int Defence;
         public int AttackSpeed = 4;
         public int AttackRange = 1;
         public int[] AttackTypes = new int[0];
+        /// <summary>
+        /// Not populated from the 317 cache: aggression lives in the server's spawn tables,
+        /// not in <c>npc.dat</c>. Kept for callers that may configure it explicitly.
+        /// </summary>
         public bool Aggressive;
+
         public bool Poisonous;
         public bool Retreats;
+
+        /// <summary>
+        /// Not populated from the 317 cache: drops are a server-side table, not an
+        /// <c>npc.dat</c> field. Kept so the combat drop path has a place to read from.
+        /// </summary>
         public int[] Drops = new int[0];
         public int StandAnimation = -1;
         public int WalkAnimation = -1;
@@ -111,7 +128,7 @@ namespace DartScape.Game.Definitions
         }
 
         /// <summary>
-        /// Loads both tables. Failures are logged and leave the affected table empty вЂ”
+        /// Loads both tables. Failures are logged and leave the affected table empty —
         /// the server still boots, which matters because a bad cache copy should not
         /// stop the world from starting.
         /// </summary>
@@ -188,13 +205,35 @@ namespace DartScape.Game.Definitions
 
             int[] offsets = BuildOffsetTable(idx, out int count);
             var definitions = new ItemDefinition[count];
+            int malformed = 0;
 
             for (int id = 0; id < count; id++)
             {
-                definitions[id] = ParseItem(dat, offsets[id], id);
+                int offset = offsets[id];
+
+                if (offset < 0 || offset >= dat.Length)
+                {
+                    // One corrupt offset must not lose the whole table; leave it null.
+                    malformed++;
+                    continue;
+                }
+
+                try
+                {
+                    definitions[id] = ParseItem(dat, offset, id);
+                }
+                catch (Exception)
+                {
+                    malformed++;
+                }
             }
 
-            Log.Info("Defs", "Loaded {0} item definitions.", count);
+            if (malformed > 0)
+            {
+                Log.Warning("Defs", "obj.dat: {0} of {1} item definitions were malformed.", malformed, count);
+            }
+
+            Log.Info("Defs", "Loaded {0} item definitions.", count - malformed);
             return definitions;
         }
 
@@ -239,6 +278,8 @@ namespace DartScape.Game.Definitions
 
         private static ItemDefinition ParseItem(byte[] dat, int offset, int id)
         {
+            if (dat == null || offset < 0 || offset >= dat.Length) return null;
+
             var def = new ItemDefinition { Id = id };
             var buffer = new PacketBuffer(dat, offset, dat.Length - offset);
 
@@ -354,18 +395,42 @@ namespace DartScape.Game.Definitions
 
             int[] offsets = BuildOffsetTable(idx, out int count);
             var definitions = new NpcDefinition[count];
+            int malformed = 0;
 
             for (int id = 0; id < count; id++)
             {
-                definitions[id] = ParseNpc(dat, offsets[id], id);
+                int offset = offsets[id];
+
+                if (offset < 0 || offset >= dat.Length)
+                {
+                    // One corrupt offset must not lose the whole table; leave it null.
+                    malformed++;
+                    continue;
+                }
+
+                try
+                {
+                    definitions[id] = ParseNpc(dat, offset, id);
+                }
+                catch (Exception)
+                {
+                    malformed++;
+                }
             }
 
-            Log.Info("Defs", "Loaded {0} NPC definitions.", count);
+            if (malformed > 0)
+            {
+                Log.Warning("Defs", "npc.dat: {0} of {1} NPC definitions were malformed.", malformed, count);
+            }
+
+            Log.Info("Defs", "Loaded {0} NPC definitions.", count - malformed);
             return definitions;
         }
 
         private static NpcDefinition ParseNpc(byte[] dat, int offset, int id)
         {
+            if (dat == null || offset < 0 || offset >= dat.Length) return null;
+
             var def = new NpcDefinition { Id = id };
             var buffer = new PacketBuffer(dat, offset, dat.Length - offset);
 
@@ -463,7 +528,12 @@ namespace DartScape.Game.Definitions
 
             if (def.Hitpoints < 1)
             {
-                def.Hitpoints = Math.Max(3, Math.Min(255, def.CombatLevel + 1));
+                // Some non-combatant definitions in the cache carry combat level 0 (for
+                // example the storeroom guards); keeping the level-1 floor of 3 for those made
+                // them indistinguishable from a level-1 chicken. A zero-combat NPC gets 1 HP.
+                def.Hitpoints = def.CombatLevel < 1
+                    ? 1
+                    : Math.Max(3, Math.Min(255, def.CombatLevel + 1));
             }
 
             if (def.Attack < 1) def.Attack = Math.Max(1, def.CombatLevel / 2 + 1);

@@ -96,13 +96,15 @@ namespace DartScape.Game
         public readonly List<Position> Waypoints = new List<Position>();
 
         /// <summary>
-        /// Where the player asked to go, kept so a path that was truncated can be continued.
+        /// Where the player asked to go, kept so a long walk can be continued across local
+        /// collision windows.
         /// </summary>
         /// <remarks>
-        /// A path is capped at 25 tiles. Without remembering the destination, a request that
-        /// ends exactly at the cap leaves the player one tile short, and because the client
-        /// walks itself it stays one tile ahead of the server for ever. Re-pathing when the
-        /// waypoint queue empties keeps the server walking until it actually arrives.
+        /// A walk packet carries at most 25 corner waypoints, not 25 tiles, and a single
+        /// 104x104 collision window is finite. Remembering the destination lets the tick
+        /// re-path when the waypoint queue empties or the player's local window is rebuilt,
+        /// so the server keeps walking until it actually arrives instead of stopping one
+        /// window short while the client walks on.
         /// </remarks>
         public Position WalkDestination;
 
@@ -171,7 +173,25 @@ namespace DartScape.Game
 
         // -- health and combat ------------------------------------------------
 
-        public int Hitpoints;
+        private int _hitpoints;
+
+        /// <summary>
+        /// Current hitpoints. This field is authoritative: the setter mirrors every change
+        /// into <see cref="CurrentLevel"/>[Hitpoints] so the client's skill panel, skill
+        /// packets and <see cref="IsDead"/> always agree. Direct assignments elsewhere
+        /// (eating, regeneration, ::hp, level-ups) therefore cannot leave the skill array
+        /// stale.
+        /// </summary>
+        public int Hitpoints
+        {
+            get { return _hitpoints; }
+            set
+            {
+                _hitpoints = value < 0 ? 0 : value;
+                CurrentLevel[Skills.Hitpoints] = _hitpoints;
+            }
+        }
+
         public int MaxHitpoints;
         public int PoisonDamage;
         public int PoisonTicks;
@@ -248,10 +268,28 @@ namespace DartScape.Game
 
         public DateTime LoginTimeUtc = DateTime.UtcNow;
         public DateTime LastActivityUtc = DateTime.UtcNow;
+
+        /// <summary>
+        /// Socket address the session arrived from (no port), for the admin panel.
+        /// </summary>
+        /// <remarks>
+        /// Set once by the login session; never sent to other clients. The admin API
+        /// exposes it so an operator can tell two same-named or LAN players apart.
+        /// </remarks>
+        public string RemoteAddress = "";
+
         public long LastChatMs;
         public long LastCommandMs;
         public int TicksSinceAction;
         public bool NewAccount;
+
+        /// <summary>
+        /// True when the player was loaded from a saved character file rather than given
+        /// starter state. <see cref="World.AddPlayer"/> uses this to keep the saved
+        /// position and current hitpoints instead of moving the player to the start point
+        /// and healing them.
+        /// </summary>
+        public bool HasSavedCharacter;
 
         /// <summary>Skills whose level-up dialogue should be shown, queued for this tick.</summary>
         public readonly List<int> PendingLevelUps = new List<int>();
@@ -261,9 +299,14 @@ namespace DartScape.Game
 
         // -- derived ----------------------------------------------------------
 
+        /// <summary>
+        /// True when hitpoints have reached zero. Hitpoints is authoritative and the
+        /// setter keeps CurrentLevel[Skills.Hitpoints] in step, so both representations
+        /// agree even for callers that still read the skill array.
+        /// </summary>
         public bool IsDead
         {
-            get { return CurrentLevel[Skills.Hitpoints] <= 0 || Hitpoints <= 0; }
+            get { return Hitpoints <= 0; }
         }
 
         public int CombatLevel
@@ -321,8 +364,8 @@ namespace DartScape.Game
             BaseLevel[Skills.Hitpoints] = 10;
             CurrentLevel[Skills.Hitpoints] = 10;
             Experience[Skills.Hitpoints] = Skills.ExperienceAt(10);
-            Hitpoints = 10;
             MaxHitpoints = 10;
+            Hitpoints = 10;
         }
 
         /// <summary>Recomputes base levels from experience. Called after loading and after XP gain.</summary>
@@ -338,6 +381,7 @@ namespace DartScape.Game
             MaxHitpoints = BaseLevel[Skills.Hitpoints];
             if (Hitpoints <= 0) Hitpoints = MaxHitpoints;
             if (Hitpoints > MaxHitpoints) Hitpoints = MaxHitpoints;
+            CurrentLevel[Skills.Hitpoints] = Hitpoints;
         }
 
         /// <summary>
@@ -415,9 +459,11 @@ namespace DartScape.Game
         /// toward the target is fine on open ground and wrong the moment anything is in the
         /// way, and the world has trees on almost every tile.
         ///
-        /// When no path exists the player still walks as far as they can, which is what the
-        /// original does — clicking the far side of a wall should bring you to the wall, not
-        /// leave you standing still.
+        /// When a pathfinder is supplied and returns nothing — the target is unreachable, or
+        /// the start lies outside the collision window it was given — the player stands still.
+        /// Falling back to a straight line there walked players through walls and, combined
+        /// with the tick's re-pathing, made them oscillate between two tiles. The straight-line
+        /// path remains only for callers that supply no pathfinder at all.
         /// </remarks>
         public void WalkTo(Position destination, PathFinder pathFinder = null)
         {
@@ -446,14 +492,70 @@ namespace DartScape.Game
                     Waypoints.AddRange(path);
                     return;
                 }
+
+                // No path: stand still rather than cutting a straight line through the map.
+                HasWalkDestination = false;
+                return;
             }
 
-            // No pathfinder, or nothing reachable: fall back to stepping directly toward the
-            // target so the player is never completely stuck.
+            // No pathfinder supplied (used by the movement unit tests): step directly so the
+            // pure movement arithmetic can be tested without a collision map.
             WalkDirect(destination);
         }
 
-        /// <summary>Straight-line fallback used when no path can be found.</summary>
+        /// <summary>
+        /// Queues a walk to any tile next to a footprint, replacing any existing path.
+        /// </summary>
+        /// <remarks>
+        /// Used when walking to an NPC or another object: the goal is a tile beside the
+        /// footprint, never the occupied tile itself. Like <see cref="WalkTo"/> this keeps the
+        /// per-tile path from <see cref="PathFinder.FindAdjacent"/> and never invents a
+        /// straight-line fallback.
+        /// </remarks>
+        public void WalkToAdjacent(Position target, int sizeX, int sizeY, PathFinder pathFinder = null)
+        {
+            Waypoints.Clear();
+            HasWalkDestination = false;
+
+            if (target.Plane != Position.Plane) return;
+
+            if (pathFinder == null)
+            {
+                // No pathfinder: preserve the old exact-tile direct walk for the tests that
+                // exercise pure movement arithmetic.
+                WalkTo(target, null);
+                return;
+            }
+
+            int width = Math.Max(1, sizeX);
+            int height = Math.Max(1, sizeY);
+            List<Position> path = pathFinder.FindAdjacent(Position, target, width, height);
+            if (path.Count == 0) return;
+
+            // Defence in depth: ReachedFacingObject treats a footprint tile as a goal too,
+            // so a corner approach could theoretically end on the NPC's own tile. Never
+            // queue a step onto the footprint; stop on the last safe tile before it.
+            int maxX = target.X + width - 1;
+            int maxY = target.Y + height - 1;
+            int count = path.Count;
+            for (int i = 0; i < path.Count; i++)
+            {
+                Position step = path[i];
+                bool insideFootprint = step.X >= target.X && step.X <= maxX &&
+                                       step.Y >= target.Y && step.Y <= maxY;
+                if (insideFootprint)
+                {
+                    count = i;
+                    break;
+                }
+            }
+
+            for (int i = 0; i < count; i++) Waypoints.Add(path[i]);
+        }
+
+        /// <summary>
+        /// Straight-line fallback used only when no pathfinder is supplied.
+        /// </summary>
         private void WalkDirect(Position destination)
         {
             int dx = destination.X - Position.X;

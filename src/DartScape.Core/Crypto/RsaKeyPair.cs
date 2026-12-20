@@ -14,7 +14,7 @@ namespace DartScape.Core.Crypto
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The 317 protocol does not sign or verify anything вЂ” RSA is only used to hide the
+    /// The 317 protocol does not sign or verify anything — RSA is only used to hide the
     /// ISAAC seed from a passive observer, and (more importantly for us) to prove that
     /// the peer speaks our handshake. The client encrypts a 128-byte block with the
     /// server's public key; the server decrypts it and checks the marker bytes.
@@ -62,7 +62,7 @@ namespace DartScape.Core.Crypto
 
         /// <summary>
         /// Decrypts a 128-byte block. Returns <c>null</c> when the ciphertext is out of
-        /// range, which is exactly what happens when a peer uses the wrong key вЂ” the
+        /// range, which is exactly what happens when a peer uses the wrong key — the
         /// login code turns that into a "bad session id" disconnect.
         /// </summary>
         public byte[] DecryptBlock(byte[] cipher, int offset)
@@ -94,7 +94,7 @@ namespace DartScape.Core.Crypto
         /// <summary>
         /// Loads a key file, generating and saving a fresh 1024-bit key when the file
         /// is missing or unreadable. A missing key must never stop the server from
-        /// starting вЂ” it just invalidates existing client sessions, which is fine.
+        /// starting — it just invalidates existing client sessions, which is fine.
         /// </summary>
         public static RsaKeyPair LoadOrCreate(string path)
         {
@@ -167,7 +167,7 @@ namespace DartScape.Core.Crypto
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
             var sb = new StringBuilder(1024);
-            sb.AppendLine("# DartScape RSA key вЂ” 317 login handshake");
+            sb.AppendLine("# DartScape RSA key — 317 login handshake");
             sb.AppendLine("# Keep server.key private. server.public.key is safe to ship in the client.");
             sb.AppendLine("modulus=" + ToHex(_modulus));
             sb.AppendLine("publicexponent=" + ToHex(_publicExponent));
@@ -249,21 +249,51 @@ namespace DartScape.Core.Crypto
 
         private static BigInteger RandomPrime(int bits)
         {
+            if (bits < 2) throw new ArgumentOutOfRangeException("bits");
+
+            // The candidate must be exactly `bits` significant bits wide. The old code allocated
+            // bits / 8 + 1 bytes and forced the top byte to 0xC0, which guaranteed a bit length
+            // of bits + 8 (or bits + 7) and could therefore never satisfy the
+            // GetBitLength(candidate) == bits check: the loop never terminated.
+            int byteCount = (bits + 7) / 8;
+            int excess = byteCount * 8 - bits;                // 0..7 bits above the target width
+            byte topMask = (byte)(0xFF >> excess);
+            byte topBit = (byte)(1 << (7 - excess));
+
             var rng = RandomNumberGenerator.Create();
             try
             {
-                var bytes = new byte[bits / 8 + 1];
-                while (true)
+                var bytes = new byte[byteCount];
+
+                // A generous guard: a random 256-bit odd number is prime about once every ~180
+                // tries, so this is far beyond any reasonable failure.
+                for (int attempt = 0; attempt < 200000; attempt++)
                 {
                     rng.GetBytes(bytes);
-                    bytes[bytes.Length - 1] = 0;              // keep the top byte positive
-                    bytes[0] |= 0xC0;                          // force the top two bits
-                    bytes[bytes.Length - 1] |= 0x01;           // force odd
 
-                    BigInteger candidate = FromBigEndian(bytes, 0, bytes.Length);
+                    // Clear any bits above the requested width, then force the highest bit so
+                    // the bit length is exactly `bits`, and the next bit so the product of two
+                    // such primes reliably has the full key bit length.
+                    bytes[0] &= topMask;
+                    bytes[0] |= topBit;
+
+                    if (excess < 7)
+                    {
+                        bytes[0] |= (byte)(topBit >> 1);
+                    }
+                    else if (byteCount > 1)
+                    {
+                        bytes[1] |= 0x80;
+                    }
+
+                    bytes[byteCount - 1] |= 0x01;              // odd
+
+                    BigInteger candidate = FromBigEndian(bytes, 0, byteCount);
                     if (BigIntUtil.GetBitLength(candidate) != bits) continue;
                     if (IsProbablePrime(candidate, 24)) return candidate;
                 }
+
+                throw new CryptographicException("Could not find a " + bits + "-bit prime.");
             }
             finally
             {

@@ -13,7 +13,8 @@
         tools\firewall.cmd -Remove             delete the DartScape rules
 
     Ports are read from config.ini when it exists, so the rules always match the
-    server's actual configuration rather than a copy of it that drifts.
+    server's actual configuration rather than a copy of it that drifts. The relay
+    rule is skipped when [relay] enabled = false.
 #>
 [CmdletBinding()]
 param(
@@ -80,6 +81,7 @@ $gamePort = 43594
 $webPort = 43595
 $adminPort = 43596
 $relayPort = 43597
+$relayEnabled = $true
 
 if ($ConfigPath -and (Test-Path $ConfigPath)) {
     Write-Host ("Reading ports from {0}" -f $ConfigPath)
@@ -104,6 +106,11 @@ if ($ConfigPath -and (Test-Path $ConfigPath)) {
                     'web' { $webPort = [int]$value }
                     'admin' { $adminPort = [int]$value }
                     'relay' { $relayPort = [int]$value }
+                }
+            }
+            'enabled' {
+                if ($section -eq 'relay') {
+                    $relayEnabled = ($value -notmatch '^(false|0|no|off)$')
                 }
             }
         }
@@ -135,17 +142,29 @@ $rules = @(
        Remote = $(if ($WebAny) { $anyRemote } else { $lanRemote });
        Note = $(if ($WebAny) { 'public, via the reverse proxy' } else { 'local network only (proxy is on this machine)' }) },
     @{ Name = 'DartScape Admin Panel'; Port = $adminPort; Remote = $lanRemote;
-       Note = 'never forwarded by the router' },
+       Note = 'never forwarded by the router' }
+)
+
+if ($relayEnabled) {
     # The relay only ever joins players on the same home network, so it has no
     # reason to accept traffic from the internet. Keeping it LAN-scoped means a
     # stray port forward cannot expose it by accident.
-    @{ Name = 'DartScape Relay'; Port = $relayPort; Remote = $lanRemote;
+    $rules += @{ Name = 'DartScape Relay'; Port = $relayPort; Remote = $lanRemote;
        Note = 'same-network players only, never forward this' }
-)
+}
 
 # --- helpers ---------------------------------------------------------------
 
 $haveCmdlets = $null -ne (Get-Command New-NetFirewallRule -ErrorAction SilentlyContinue)
+$isXp = [Environment]::OSVersion.Version.Major -lt 6
+
+if (-not $haveCmdlets -and $isXp) {
+    Write-Host ''
+    Write-Host 'Windows XP has no NetSecurity module, and XP''s netsh firewall command cannot express these rules.' -ForegroundColor Red
+    Write-Host 'Configure Windows Firewall manually, or run this script on Windows Vista or newer.' -ForegroundColor Red
+    try { Stop-Transcript | Out-Null } catch { }
+    exit 1
+}
 
 function Remove-DartScapeRule([string]$name) {
     if ($haveCmdlets) {
@@ -174,7 +193,8 @@ function Add-DartScapeRule([string]$name, [int]$port, [string[]]$remote) {
         New-NetFirewallRule @parameters | Out-Null
     }
     else {
-        # netsh is the only option on XP and on machines without the NetSecurity module.
+        # netsh advfirewall is the fallback on Vista+ machines without the
+        # NetSecurity module. Windows XP is refused before this point.
         $command = 'netsh advfirewall firewall add rule name="{0}" dir=in action=allow protocol=TCP localport={1} profile=any enable=yes' -f $name, $port
 
         if ($remote -notcontains 'Any') {

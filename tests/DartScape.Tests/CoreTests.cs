@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Globalization;
 using System.Numerics;
+using System.Reflection;
 using System.Text;
 using DartScape.Core.Cache;
 using DartScape.Core.Crypto;
@@ -253,6 +254,31 @@ namespace DartScape.Tests
 
                 Harness.True(differs, "server and client streams must not be identical");
             });
+
+            Harness.Test("initialisation matches the reference 317 ISAAC generator", () =>
+            {
+                // Expected values computed from refs/Rs317.Library.Client/isaac/
+                // ISAACRandomGenerator.cs with seed { 1, 2, 3, 4 }. This catches the old
+                // deviation where a..h started at zero and GoldenRatio was added per word.
+                int[] expected =
+                {
+                    unchecked((int)0xDAF8863E),
+                    unchecked((int)0x74A5CB37),
+                    unchecked((int)0xAFD4ED73),
+                    unchecked((int)0x877C7C44),
+                    unchecked((int)0x8FC83D9B),
+                    unchecked((int)0x606024AD),
+                    unchecked((int)0xFF7A07AA),
+                    unchecked((int)0x4FB9C0C7)
+                };
+
+                var random = new IsaacRandom(new[] { 1, 2, 3, 4 });
+
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    Harness.Equal(expected[i], random.NextInt(), "value " + i);
+                }
+            });
         }
 
         private static void RsaTests()
@@ -314,6 +340,24 @@ namespace DartScape.Tests
             {
                 RsaKeyPair key = RsaKeyPair.Generate(1024);
                 Harness.Equal(RsaKeyPair.BlockSize, key.ModulusBytes.Length, "modulus length");
+            });
+
+            Harness.Test("the managed RSA fallback generates a small key and terminates", () =>
+            {
+                // Generate() normally uses the platform CSP. Exercise the fallback used on
+                // stripped XP images directly; the old RandomPrime allocated bits/8+1 bytes
+                // and forced the top byte, so its bit-length check could never pass.
+                MethodInfo managed = typeof(RsaKeyPair).GetMethod(
+                    "GenerateManaged", BindingFlags.NonPublic | BindingFlags.Static);
+                Harness.NotNull(managed, "GenerateManaged method");
+
+                RsaKeyPair key = (RsaKeyPair)managed.Invoke(null, new object[] { 512 });
+
+                Harness.NotNull(key, "managed key");
+                Harness.True(key.CanDecrypt, "private exponent present");
+
+                BigInteger modulus = RsaKeyPair.FromBigEndian(key.ModulusBytes, 0, key.ModulusBytes.Length);
+                Harness.Equal(512, BigIntUtil.GetBitLength(modulus), "512-bit modulus");
             });
         }
 

@@ -18,7 +18,7 @@ namespace DartScape.Web.Http
     /// </para>
     /// <para>
     /// The builder tracks whether a comma is needed, so a caller can append values in a
-    /// loop without worrying about separators вЂ” the single most common source of broken
+    /// loop without worrying about separators — the single most common source of broken
     /// hand-written JSON.
     /// </para>
     /// </remarks>

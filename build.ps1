@@ -19,7 +19,11 @@
         build.cmd                 Release build
         build.cmd -DebugBuild     Debug build
         build.cmd -SkipTests      do not run the test suite
-        build.cmd -Clean          wipe bin\ first (destroys the local world)
+        build.cmd -Clean          wipe bin\ first (keeps the local world)
+        build.cmd -StopRunning    stop running DartScape processes so bin\ can
+                                   be updated; this hard-kills the console
+                                   server, so graceful shutdown does not run
+                                   and characters may not be saved
 #>
 [CmdletBinding()]
 param(
@@ -73,7 +77,8 @@ if ($running.Count -gt 0) {
 
     Write-Host ''
     Write-Host '  Close it and run build again, or use -StopRunning to let the build do it.'
-    Write-Host '  Characters are saved on a clean shutdown; -StopRunning kills the process.'
+    Write-Host '  Characters are saved on a clean shutdown; -StopRunning hard-kills the'
+    Write-Host '  console server, so graceful shutdown does not run and characters may not be saved.'
     Write-Host ''
 
     if (-not $StopRunning) {
@@ -103,15 +108,16 @@ if ($Clean -and (Test-Path $binDir)) {
     Write-Step 'Cleaning bin'
 
     # Keep the world: wiping a live server's characters because someone asked for
-    # a clean build would be a genuinely awful surprise.
-    $preserve = @('data', 'logs', 'config.ini', 'keys')
+    # a clean build would be a genuinely awful surprise. launcher-data holds the
+    # launcher's saved settings (including the saved password), so keep it too.
+    $preserve = @('data', 'logs', 'config.ini', 'keys', 'launcher-data')
 
     foreach ($item in Get-ChildItem -Path $binDir -Force) {
         if ($preserve -contains $item.Name) { continue }
         Remove-Item -Path $item.FullName -Recurse -Force
     }
 
-    Write-Ok 'removed build output, kept data\, logs\, keys\ and config.ini'
+    Write-Ok 'removed build output, kept data\, logs\, keys\, config.ini and launcher-data'
 }
 
 # --- build -----------------------------------------------------------------

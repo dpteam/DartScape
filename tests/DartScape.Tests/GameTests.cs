@@ -388,7 +388,7 @@ namespace DartScape.Tests
                 Harness.Equal(1L, world.TickCount, "one tick");
             });
 
-            Harness.Test("a walk longer than the path cap still arrives", () =>
+            Harness.Test("a walk longer than 25 tiles still arrives", () =>
             {
                 // A path is capped at 25 tiles, so a longer request would stop one tile short
                 // unless the server keeps re-pathing. Because the client walks itself, that one
@@ -446,7 +446,7 @@ namespace DartScape.Tests
 
                 player.WalkTo(new Position(startX + length, startY, 0), world.Paths);
 
-                Harness.Equal(PathFinder.MaxPathLength, player.Waypoints.Count, "the path is capped");
+                Harness.Equal(length, player.Waypoints.Count, "the full per-tile path is queued");
                 Harness.True(player.HasWalkDestination, "the destination is remembered");
 
                 for (int i = 0; i < length + 10; i++) world.Tick();

@@ -31,7 +31,7 @@ Drop the folder on a machine, run the exe, and you are in the world.
 | **Client** | Software renderer, real cache, interpolated movement, chat, sidebar interface, minimap |
 | **Launcher** | MSHTML shell (works on XP), account form, server browser, three themes |
 | **Web** | Public status site with live player list, plus a LAN-only admin panel |
-| **Relay** | NAT-hairpin workaround for players behind the same router |
+| **Relay** | NAT-hairpin TCP relay. It listens on its own port but is not yet wired into the login path |
 
 ## Roadmap
 
@@ -39,7 +39,9 @@ Beyond the engine work in [docs/PIPELINE.md](docs/PIPELINE.md), the requested
 features and their design are written down in
 **[docs/REQUESTS.md](docs/REQUESTS.md)**:
 
-* **Isometric renderer** — in progress: diamond tiles, elevation, visible walls.
+The isometric heightfield renderer — diamond tiles, elevation, visible walls —
+is implemented. The remaining requests are:
+
 * **De-branding** — a neutral identity so a fork renames the project from config
   rather than by find-and-replace (the DPT_Social `[branding]` pattern).
 * **Russian language** — interface, chat and cache strings, with the protocol
@@ -107,7 +109,7 @@ build.cmd -SkipTests    # build only
 DartScape.Core      protocol · crypto · cache · logging · config · supervision
 DartScape.Game      world · entities · skills · combat · definitions · storage
 DartScape.Web       HTTP server · public API · admin API · static assets
-DartScape.Relay     NAT-hairpin TCP relay
+DartScape.Relay     NAT-hairpin TCP relay (listening, not wired into login)
 DartScape.Server    entry point · socket · tick loop
 DartScape.Client    renderer · cache reader · protocol client
 DartScape.Launcher  MSHTML shell · server browser
@@ -153,10 +155,11 @@ tools\check-xp.ps1
 ```
 
 It parses PE headers to confirm every executable declares subsystem 5.01, checks
-each `.config` names v4.0, audits every `DllImport` against an allowlist of APIs
-that exist on XP, and fails the build if any code uses something from a later
-framework (`System.Text.Json`, `HttpClient`, `Span<T>`, `nameof`, string
-interpolation, and so on).
+each `.config` names v4.0, audits every `DllImport` library against an allowlist
+of DLLs that exist on XP (and checks that known post-XP imports are guarded), and
+greps the source for about a dozen forbidden patterns such as `System.Text.Json`,
+`HttpClient` and `Span<T>`. The grep pass is a heuristic: it catches common
+post-4.0 APIs and C# 6+ syntax, not every API that is missing from .NET 4.0.
 
 The launcher uses MSHTML, because WebView2 has no XP build and bundling Chromium
 would multiply the download by thirty. Its interface is ES3/ES5 CSS 2.1, which
@@ -169,22 +172,25 @@ dotnet build DartScape.slnx -c Release
 tests\DartScape.Tests\bin\Release\net40\DartScape.Tests.exe --cache assets\cache317
 ```
 
-103 tests, no test framework — the harness is a hundred lines and runs on 4.0.
-They cover the wire format, the crypto, the cache, the game model and the
-infrastructure. The cache tests run against the real 11 MB cache in the
-repository, which is what caught the length-table index format, the
-newline-terminated definition strings and the headerless bzip2 framing.
+258 tests, no test framework — the harness is a hundred lines and runs on 4.0.
+243 run without any arguments, 10 need the cache (`--cache assets\cache317`) and
+5 need a running server (`--live 127.0.0.1:43594`). They cover the wire format,
+the crypto, the cache, the game model and the infrastructure. The cache tests
+run against the real 11 MB cache in the repository, which is what caught the
+length-table index format, the newline-terminated definition strings and the
+headerless bzip2 framing.
 
 ## The pipeline
 
 What is done, what is missing, and in what order it should be built:
 **[docs/PIPELINE.md](docs/PIPELINE.md)**.
 
-The short version: collision and pathfinding next, then object interaction, then
-the interface system, then the 3D scene. Combat is melee only, NPC stats are
-derived from combat level because the cache does not carry them, and the terrain
-is procedural rather than real map data. All of that is written down there
-instead of being left for you to discover.
+The short version: collision, pathfinding and the real cache landscape are
+ported; what remains is object interaction, then the interface system, then the
+3D scene. Combat is melee only and NPC stats are derived from combat level
+because the cache does not carry them. The world's landscape is loaded from the
+cache; the procedural heightfield is only the fallback when there is no cache.
+All of that is written down there instead of being left for you to discover.
 
 ## Repository layout
 
@@ -193,7 +199,7 @@ bin/            the live development instance (gitignored)
 src/            the seven assemblies
 tests/          the test runner
 tools/          build checks, packaging, firewall, icon generation
-docs/           architecture, deployment, pipeline, web API
+docs/           architecture, deployment, pipeline, porting, requests, web API
 assets/         logo, icons, and the 317 cache
 config.example.ini   documented config template
 build.cmd       build everything and stage bin\

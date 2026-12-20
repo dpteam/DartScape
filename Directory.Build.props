@@ -45,9 +45,10 @@
   </PropertyGroup>
 
   <!--
-    Output layout: normal bin/obj per project (gitignored). `tools\build.ps1`
-    collects the runnable output into artifacts\dist so packaging has one
-    obvious directory to zip.
+    Output layout: normal bin/obj per project (gitignored). The root `build.ps1`
+    stages the runnable development instance into the top-level `bin\` folder;
+    `tools\package.ps1` stages release packages into `artifacts\dist` so
+    packaging has one obvious directory to zip.
   -->
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">

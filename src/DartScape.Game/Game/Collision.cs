@@ -341,9 +341,12 @@ namespace DartScape.Game
         /// <remarks>
         /// <para>
         /// This is the original's test, transcribed. An orthogonal step checks one mask on the
-        /// destination; a diagonal step checks three — the destination's diagonal mask plus both
-        /// orthogonal neighbours' masks. That third check is what stops a character cutting the
-        /// corner between two walls, and it is the single most visible difference between a real
+        /// destination; a diagonal step checks three masks on the destination and its two
+        /// orthogonal neighbours. The destination mask is the trap: the reference folds the two
+        /// adjacent direction bits into it as well as the diagonal bit, so a north-east step
+        /// tests <c>0x12801e0</c> = base | north | north-east | east, not just
+        /// <c>base | north-east</c>. Leaving those two bits out lets a character cut corners that
+        /// the original refuses, which is the single most visible difference between a real
         /// pathfinder and a straight line.
         /// </para>
         /// <para>
@@ -373,33 +376,39 @@ namespace DartScape.Game
                 return (destination & (WalkMaskBase | BlockMoveWest)) == 0;
             }
 
-            // Diagonal: destination's own diagonal bit, plus both orthogonal neighbours, so a
-            // character cannot slip between the corners of two walls.
+            // Diagonal: the destination's mask also includes the two adjacent direction bits, plus
+            // both orthogonal neighbours, so a character cannot slip between the corners of two
+            // walls. The literals from Client.cs doWalkTo (0x128010e, 0x1280183, 0x1280138,
+            // 0x12801e0) decompose into WalkMaskBase (0x1280100) plus these direction bits.
             int horizontal = FlagsAt(toX, fromY);
             int vertical = FlagsAt(fromX, toY);
 
             if (dx > 0 && dy > 0)
             {
-                return (destination & (WalkMaskBase | BlockMoveNorthEast)) == 0
+                // 0x12801e0 = base | north (0x20) | north-east (0x40) | east (0x80).
+                return (destination & (WalkMaskBase | BlockMoveNorth | BlockMoveNorthEast | BlockMoveEast)) == 0
                     && (horizontal & (WalkMaskBase | BlockMoveEast)) == 0
                     && (vertical & (WalkMaskBase | BlockMoveNorth)) == 0;
             }
 
             if (dx < 0 && dy > 0)
             {
-                return (destination & (WalkMaskBase | BlockMoveNorthWest)) == 0
+                // 0x1280138 = base | north (0x20) | north-west (0x10) | west (0x08).
+                return (destination & (WalkMaskBase | BlockMoveNorth | BlockMoveNorthWest | BlockMoveWest)) == 0
                     && (horizontal & (WalkMaskBase | BlockMoveWest)) == 0
                     && (vertical & (WalkMaskBase | BlockMoveNorth)) == 0;
             }
 
             if (dx > 0 && dy < 0)
             {
-                return (destination & (WalkMaskBase | BlockMoveSouthEast)) == 0
+                // 0x1280183 = base | south-east (0x01) | south (0x02) | east (0x80).
+                return (destination & (WalkMaskBase | BlockMoveSouthEast | BlockMoveSouth | BlockMoveEast)) == 0
                     && (horizontal & (WalkMaskBase | BlockMoveEast)) == 0
                     && (vertical & (WalkMaskBase | BlockMoveSouth)) == 0;
             }
 
-            return (destination & (WalkMaskBase | BlockMoveSouthWest)) == 0
+            // 0x128010e = base | south-west (0x04) | south (0x02) | west (0x08).
+            return (destination & (WalkMaskBase | BlockMoveSouthWest | BlockMoveSouth | BlockMoveWest)) == 0
                 && (horizontal & (WalkMaskBase | BlockMoveWest)) == 0
                 && (vertical & (WalkMaskBase | BlockMoveSouth)) == 0;
         }
@@ -409,10 +418,20 @@ namespace DartScape.Game
         /// footprint of the given size.
         /// </summary>
         /// <remarks>
+        /// <para>
         /// This is what makes a click on an NPC or a tree walk you to a tile <em>next to</em> it
         /// rather than onto it. The original calls this from the goal test inside the
         /// pathfinder, so the search stops as soon as it reaches any adjacent tile rather than
         /// running all the way to the target and failing.
+        /// </para>
+        /// <para>
+        /// <c>surroundings</c> is the object definition's face value, not the collision direction
+        /// bitfield. Its low nibble is the legacy face encoding (north 1, east 2, south 4,
+        /// west 8), which is a different bit order from the <c>BlockMove*</c> constants; passing
+        /// the direction constants here was a porting error. The tile flag tests still use the
+        /// collision masks (<see cref="BlockMoveWest"/> etc.), matching <c>CollisionMap.cs</c>
+        /// <c>reachedFacingObject</c>.
+        /// </para>
         /// </remarks>
         public bool ReachedFacingObject(int x, int y, int objectX, int objectY,
             int sizeX, int sizeY, int surroundings)
@@ -422,17 +441,21 @@ namespace DartScape.Game
 
             if (x >= objectX && x <= maxX && y >= objectY && y <= maxY) return true;
 
+            // Reference: west tile(&8)==0 && (surroundings & 8)==0.
             if (x == objectX - 1 && y >= objectY && y <= maxY
-                && (FlagsAt(x, y) & BlockMoveWest) == 0 && (surroundings & BlockMoveWest) == 0) return true;
+                && (FlagsAt(x, y) & BlockMoveWest) == 0 && (surroundings & 8) == 0) return true;
 
+            // Reference: east tile(&0x80)==0 && (surroundings & 2)==0 (face bit 2, not 0x80).
             if (x == maxX + 1 && y >= objectY && y <= maxY
-                && (FlagsAt(x, y) & BlockMoveEast) == 0 && (surroundings & BlockMoveEast) == 0) return true;
+                && (FlagsAt(x, y) & BlockMoveEast) == 0 && (surroundings & 2) == 0) return true;
 
+            // Reference: south tile(&2)==0 && (surroundings & 4)==0 (face bit 4, not 0x02).
             if (y == objectY - 1 && x >= objectX && x <= maxX
-                && (FlagsAt(x, y) & BlockMoveSouth) == 0 && (surroundings & BlockMoveSouth) == 0) return true;
+                && (FlagsAt(x, y) & BlockMoveSouth) == 0 && (surroundings & 4) == 0) return true;
 
+            // Reference: north tile(&0x20)==0 && (surroundings & 1)==0 (face bit 1, not 0x20).
             if (y == maxY + 1 && x >= objectX && x <= maxX
-                && (FlagsAt(x, y) & BlockMoveNorth) == 0 && (surroundings & BlockMoveNorth) == 0) return true;
+                && (FlagsAt(x, y) & BlockMoveNorth) == 0 && (surroundings & 1) == 0) return true;
 
             return false;
         }
@@ -449,15 +472,21 @@ namespace DartScape.Game
     /// expect, and a "better" algorithm finds paths a tile shorter that feel wrong.
     /// </para>
     /// <para>
-    /// Three behaviours are copied because they are visible in play: the goal test can be
-    /// "adjacent to this object" rather than "on this tile", an unreachable target falls back to
-    /// the closest reachable tile, and a path longer than 25 tiles is truncated rather than
-    /// refused.
+    /// <see cref="Find"/> returns the full per-tile path: local prediction and the server's tick
+    /// stepping both need every tile. The wire packet needs only the corners, so
+    /// <see cref="CollapseWaypoints"/> reproduces the reference's backtrack that records a tile
+    /// only when the movement direction changes, and caps that list at
+    /// <see cref="MaxPathLength"/> corners. A straight run of any length is a single waypoint;
+    /// the cap is on corners, not on tiles.
     /// </para>
     /// </remarks>
     public sealed class PathFinder
     {
-        /// <summary>Longest path a single request may produce, matching the original.</summary>
+        /// <summary>
+        /// Maximum number of corner waypoints a single walk packet may carry, matching the
+        /// original's <c>maxPathSize = 25</c> on the collapsed walking queue. This is not a
+        /// tile limit: a straight 100-tile run collapses to one waypoint.
+        /// </summary>
         public const int MaxPathLength = 25;
 
         /// <summary>Queue capacity. The original uses 4000.</summary>
@@ -542,12 +571,15 @@ namespace DartScape.Game
                 int cy = _queueY[head];
                 head = (head + 1) % QueueCapacity;
 
+                // Reference tests the goal for every dequeued node, including the origin: a
+                // player already adjacent to the target must stop (empty path), not walk away
+                // and around to another adjacent tile.
                 bool atGoal = sizeX > 0
                     ? _map.ReachedFacingObject(cx + _map.BaseX, cy + _map.BaseY,
                         to.X, to.Y, sizeX, sizeY, surroundings)
                     : (cx == targetX && cy == targetY);
 
-                if (atGoal && !(cx == startX && cy == startY))
+                if (atGoal)
                 {
                     reached = true;
                     foundX = cx;
@@ -561,22 +593,31 @@ namespace DartScape.Game
                 // 1 = y+1, 2 = x+1, 4 = y-1, 8 = x-1. A step east therefore stores 8, because
                 // the way back is west. Swapping those two produces a path that zig-zags into
                 // a wall, which is exactly what the test caught.
-                Expand(cx, cy, cx, cy + 1, 0x04, nextDistance, ref tail);   // north
+                //
+                // Expansion order matches Client.cs doWalkTo: west, east, south, north, then
+                // south-west, south-east, north-west, north-east. It decides which of two
+                // equally short paths wins, so changing it changes the paths players see.
+                Expand(cx, cy, cx - 1, cy, 0x02, nextDistance, ref tail);   // west
                 Expand(cx, cy, cx + 1, cy, 0x08, nextDistance, ref tail);   // east
                 Expand(cx, cy, cx, cy - 1, 0x01, nextDistance, ref tail);   // south
-                Expand(cx, cy, cx - 1, cy, 0x02, nextDistance, ref tail);   // west
+                Expand(cx, cy, cx, cy + 1, 0x04, nextDistance, ref tail);   // north
 
-                Expand(cx, cy, cx - 1, cy + 1, 0x06, nextDistance, ref tail);   // north-west
-                Expand(cx, cy, cx + 1, cy + 1, 0x0C, nextDistance, ref tail);   // north-east
                 Expand(cx, cy, cx - 1, cy - 1, 0x03, nextDistance, ref tail);   // south-west
                 Expand(cx, cy, cx + 1, cy - 1, 0x09, nextDistance, ref tail);   // south-east
+                Expand(cx, cy, cx - 1, cy + 1, 0x06, nextDistance, ref tail);   // north-west
+                Expand(cx, cy, cx + 1, cy + 1, 0x0C, nextDistance, ref tail);   // north-east
             }
 
             if (!reached)
             {
                 if (!closestIfBlocked) return path;
 
-                // Walk as close as possible: the 3x3 block around the target, nearest first.
+                // Walk as close as possible: the 3x3 block around the target, in the reference's
+                // scan order (deviationX outer, deviationY inner). The origin is included: its
+                // distance is 0, so once the player is already at the closest reachable tile the
+                // fallback selects the origin and returns no steps instead of picking another
+                // tile and oscillating with the caller's re-path. The reference's 100-step cap
+                // is kept as the initial best.
                 int best = 100;
 
                 for (int dx = -1; dx <= 1; dx++)
@@ -587,9 +628,6 @@ namespace DartScape.Game
                         int ny = targetY + dy;
 
                         if (nx < 1 || ny < 1 || nx > Size - 2 || ny > Size - 2) continue;
-
-                        int marker = _visited[ny * Size + nx];
-                        if (marker == 0 || marker == 99) continue;
 
                         int distance = _distance[ny * Size + nx];
                         if (distance >= best) continue;
@@ -606,9 +644,9 @@ namespace DartScape.Game
             }
 
             // --- backtrack ----------------------------------------------------
-            // The guard is the whole grid, not the path cap. Capping here truncates the path at
-            // the destination end, leaving a gap next to the player — which is a teleport, and a
-            // silent one. The cap is applied below, to the path in the order it is walked.
+            // The guard is the whole grid. The path is returned per tile in full; the wire
+            // collapse and its 25-corner cap happen in CollapseWaypoints, after local prediction
+            // has taken the tiles it needs.
             int walkX = foundX;
             int walkY = foundY;
             int guard = 0;
@@ -632,9 +670,68 @@ namespace DartScape.Game
 
             path.Reverse();
 
-            if (path.Count > MaxPathLength) path.RemoveRange(MaxPathLength, path.Count - MaxPathLength);
-
             return path;
+        }
+
+        /// <summary>
+        /// Collapses a full per-tile path into the corner waypoints a walk packet carries,
+        /// capped at <see cref="MaxPathLength"/> corners.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// This is the forward equivalent of the reference's backtrack in
+        /// <c>Client.cs doWalkTo</c>. That loop walks from the destination towards the origin
+        /// and appends a tile only when the stored direction-to-parent changes, then keeps the
+        /// first <c>maxPathSize</c> (25) entries from the player's end. In forward order that
+        /// means a tile is a waypoint only when the step leaving it differs from the step that
+        /// entered it; the destination is always the last waypoint. A straight path therefore
+        /// collapses to one waypoint — the destination — no matter how many tiles long it is.
+        /// </para>
+        /// <para>
+        /// <paramref name="from"/> is needed only to recover the direction of the first step,
+        /// since the full path excludes the origin.
+        /// </para>
+        /// </remarks>
+        public static List<Position> CollapseWaypoints(Position from, IList<Position> path)
+        {
+            var result = new List<Position>();
+            if (path == null || path.Count == 0) return result;
+
+            int previousX = from.X;
+            int previousY = from.Y;
+            int previousDx = 0;
+            int previousDy = 0;
+
+            for (int i = 0; i < path.Count; i++)
+            {
+                Position current = path[i];
+                int dx = current.X - previousX;
+                int dy = current.Y - previousY;
+
+                if (i > 0 && (dx != previousDx || dy != previousDy))
+                {
+                    // The direction changed at path[i - 1], so that tile is a corner.
+                    result.Add(path[i - 1]);
+                }
+
+                if (i == path.Count - 1)
+                {
+                    // The destination is always waypoint 0 of the reference's queue.
+                    result.Add(current);
+                }
+
+                previousDx = dx;
+                previousDy = dy;
+                previousX = current.X;
+                previousY = current.Y;
+            }
+
+            if (result.Count > MaxPathLength)
+            {
+                result.RemoveRange(MaxPathLength, result.Count - MaxPathLength);
+            }
+
+            return result;
         }
 
         private void Expand(int fromX, int fromY, int toX, int toY, int marker, int distance, ref int tail)

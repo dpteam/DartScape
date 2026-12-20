@@ -24,9 +24,9 @@ The port follows `Rs317.Library.Client`, because it is the faithful one.
 
 | Area | State |
 |---|---|
-| Collision flags | Ported. Bit values, `reset()` semantics, `markWall`/`markObject` tables, diagonal rule. |
-| Pathfinding | Ported BFS with the original's marker encoding, queue size and goal test. |
-| Walk packet | Ported: path from the client, `LEShortA` anchor, signed-byte deltas, run byte. |
+| Collision flags | Ported. Bit values, `reset()` semantics, `markWall` direction-bit tables, `markObject` footprint rotation and the full diagonal masks. Impenetrable bits are approximated: DartScape uses a single `0x20000` flag and `WorldMap` passes `impenetrable: false`, so landscape objects never set projectile-impenetrable flags. |
+| Pathfinding | Ported BFS with the original's marker encoding, queue size, expansion order, goal test (including the origin) and deterministic fallback. `Find` returns the full per-tile path; `CollapseWaypoints` reproduces the reference's corner backtrack capped at 25 corners. |
+| Walk packet | Ported: collapsed corner waypoints from the client, `LEShortA` anchor, signed-byte deltas, run byte. |
 | Server validation | Every step re-checked against the server's own map. |
 | Local movement | The client moves itself and interpolates; the server validates and reconciles. |
 | Landscape data | Ported. Regions, terrain, objects and floor definitions read from the cache. |
@@ -78,7 +78,7 @@ Each of these alone is enough to make movement look like it is lagging.
 | A long path was truncated at the near end | A silent gap between the player and the first waypoint, i.e. a teleport |
 
 The last one is worth spelling out because the tests only caught it by asserting
-that **every consecutive pair of waypoints is exactly one tile apart** вЂ” the gap was
+that **every consecutive pair of waypoints is exactly one tile apart** — the gap was
 at the *start* of the path, where a "does it reach the destination" test never
 looks.
 
@@ -86,7 +86,7 @@ looks.
 
 Anything that subtracts two timestamps uses `TimeUtil.MonotonicMs()`, not
 `Environment.TickCount`. The latter is 32-bit and wraps every 24.8 days; a wrap
-during a subtraction produces a delta of about в€’2ВіВ№ ms, which freezes or teleports
+during a subtraction produces a delta of about −2³¹ ms, which freezes or teleports
 every interpolated entity at once.
 
 ---
@@ -108,35 +108,59 @@ backwards, and it cost a debugging session.
 | `0x40` | north-east |
 | `0x80` | east |
 | `0x100` | tile is solid (object footprint) |
-| `0x20000` | impenetrable (blocks projectiles) |
+| `0x20000` | impenetrable (blocks projectiles) — simplified; see below |
 | `0x80000` | reserved, present in every mask, never set |
 | `0x200000` | whole tile blocked |
-| `0x1000000` | **void вЂ” no floor** |
+| `0x1000000` | **void — no floor** |
 
 Two facts that are easy to miss:
 
 * **`reset()` leaves every interior tile at `0x1000000`.** Nothing is walkable
   until the map loader clears that bit per tile. A collision map that only marks
   obstacles produces a world where nobody can move at all. This is why
-  `WorldTerrain.BuildCollision` calls `MarkFloor` before it marks anything.
+  `WorldMap.BuildCollision` / `WorldTerrain.BuildCollision` calls `MarkFloor`
+  before it marks anything.
 * **A movement test is a mask comparison, not a bit test.** The mask is
   `Void | Blocked | Reserved | Solid | <direction bit>`. Testing only `Solid`
   lets a character walk into unloaded ground.
 
+The **`markWall` direction-bit tables** are ported literally for straight,
+diagonal and two-sided walls (`CollisionMap.markWall` in
+`refs/Rs317.Library.Client/CollisionMap.cs`), as are `markSolidOccupant`'s
+footprint rotation and blocked bit. The **impenetrable** part is only
+approximated: the reference marks projectile-blocking edges with a separate
+table of `0x1000`-range bits when `impenetrable` is true, whereas DartScape has
+a single `Impenetrable = 0x20000` flag ORed onto the same tiles. Also `WorldMap`
+passes `impenetrable: false` for every landscape object, so in the real world
+no object sets any projectile-blocking bit at all.
+
 ### The diagonal rule
 
-A diagonal step needs **three** masks clear: the destination's diagonal bit, and
-both orthogonal neighbours' directional bits.
+A diagonal step needs **three** masks clear: the destination's diagonal mask and
+both orthogonal neighbours' masks. The destination mask is the trap: the
+reference folds the two adjacent direction bits into it as well as the diagonal
+bit, so each direction has a different literal.
 
 ```
-NE into (x+1, y+1):  dest & (base|0x40) == 0
-                     and (x+1, y) & (base|0x80) == 0
-                     and (x, y+1) & (base|0x20) == 0
+NE into (x+1, y+1):  dest & (base|N|NE|E) == 0   // 0x12801e0 = base|0x20|0x40|0x80
+                     and (x+1, y) & (base|E) == 0
+                     and (x, y+1) & (base|N) == 0
+NW into (x-1, y+1):  dest & (base|N|NW|W) == 0  // 0x1280138
+                     and (x-1, y) & (base|W) == 0
+                     and (x, y+1) & (base|N) == 0
+SE into (x+1, y-1):  dest & (base|SE|S|E) == 0  // 0x1280183
+                     and (x+1, y) & (base|E) == 0
+                     and (x, y-1) & (base|S) == 0
+SW into (x-1, y-1):  dest & (base|SW|S|W) == 0  // 0x128010e
+                     and (x-1, y) & (base|W) == 0
+                     and (x, y-1) & (base|S) == 0
 ```
 
-That third and second clause is what stops a character cutting the corner
-between two walls. Without it a diagonal move is legal through any gap, which is
-the single most visible difference between a real pathfinder and a straight line.
+Here `base` is `0x1280100` (`Void | Blocked | Reserved | Solid`). The extra
+adjacent bits on the destination, plus both orthogonal neighbours, are what stop
+a character cutting the corner between two walls. Testing only the diagonal bit
+on the destination is not cosmetic: it lets diagonal steps through corners the
+original refuses.
 
 ---
 
@@ -151,8 +175,9 @@ Plain **BFS**, not A*:
 * `distance[104][104]` is only read by the "walk as close as possible" fallback.
 * Queue is a **ring buffer of 4000** ints per axis.
 * Bounds are `1..102`; the border ring of the map is never entered.
-* Expansion order is north, east, south, west, then NW, NE, SW, SE. The order is
-  not arbitrary: it decides which of two equally short paths wins.
+* Expansion order is **west, east, south, north, then SW, SE, NW, NE**, matching
+  `Client.cs doWalkTo`. The order is not arbitrary: it decides which of two
+  equally short paths wins.
 
 ### The marker encoding
 
@@ -170,7 +195,7 @@ The value stored at a tile is the direction that leads **back to its parent**:
 | 12 | `0x0C` | `(-1, -1)` |
 
 A step **east** therefore stores **8**, because the way back is west. Getting this
-inverted produces a path that zig-zags into a wall вЂ” the symptom looks like a
+inverted produces a path that zig-zags into a wall — the symptom looks like a
 broken collision map, which is why the test asserts that every consecutive pair of
 waypoints is exactly one tile apart.
 
@@ -179,13 +204,24 @@ waypoints is exactly one tile apart.
 The goal is not always "this tile". For an interaction it is "adjacent to this
 footprint", via `ReachedFacingObject`. That is why a click on an NPC stops you
 next to it rather than on it, and why the search does not run to the target and
-fail.
+fail. The reference tests the goal on **every dequeued node, including the
+origin**; a player already standing next to the target therefore stops with an
+empty path instead of walking around to a different adjacent tile.
+
+`ReachedFacingObject` takes a `surroundings` value that is the object's **face**
+encoding, not the collision direction bitfield: the reference tests `& 8` for the
+west side, `& 2` for the east side, `& 4` for the south and `& 1` for the north.
 
 ### Fallback
 
-When the target is unreachable and the caller allows it, the search scans the 3Г—3
-block around the target for the visited tile with the smallest distance, and paths
-there. That is what makes clicking the far side of a wall walk you up to the wall.
+When the target is unreachable and the caller allows it, the search scans the 3×3
+block around the target in the reference's deterministic order (X then Y) for the
+visited tile with the smallest distance, and paths there. That is what makes
+clicking the far side of a wall walk you up to the wall. The origin is **included**
+in that scan: its distance is 0, so when the player is already at the closest
+reachable tile the fallback chooses the origin and returns no steps, instead of
+picking another tile and oscillating with the caller's re-path. The reference's
+100-step initial bound is kept.
 
 ---
 
@@ -197,22 +233,28 @@ there. That is what makes clicking the far side of a wall walk you up to the wal
 [opcode][x: LEShortA][(dx, dy) signed-byte pairs][y: LEShort][run: putByteC]
 ```
 
-* **The anchor is the first step**, closest to the player.
+* **The anchor is the first collapsed waypoint**, i.e. the first corner nearest
+  the player, or the destination itself when the path is straight.
 * Every delta is relative to **the anchor**, not to the previous waypoint.
 * The trailing short is the **anchor's** y, not the destination's. This is
   genuinely strange and it is what the original does.
-* `LEShortA` is `(byte)(v + 128), (byte)(v >> 8)` вЂ” little-endian with the *low*
+* `LEShortA` is `(byte)(v + 128), (byte)(v >> 8)` — little-endian with the *low*
   byte offset. `ShortA` is the same offset with the bytes the other way round.
   Confusing them yields a coordinate a few hundred tiles off, with no error.
-* At most **25** waypoints; the rest is dropped and the client re-paths on the next
-  click.
+* At most **25 corner waypoints**; the rest is dropped. The cap is on corners,
+  not tiles: `PathFinder.Find` keeps the full per-tile list for local prediction
+  and server stepping, while `CollapseWaypoints` reproduces the reference
+  backtrack that records a tile only when the movement direction changes and
+  caps that list at 25 from the player's end. A straight 100-tile run is one
+  waypoint, so a 30-tile straight click carries the full destination rather than
+  stopping at 25 tiles.
 * One trailing byte: `putByteC(run)` = `(byte)(-run)`.
 
 ### Deviation in this project
 
 The framing is `[opcode][length:2][payload]` with the opcode XORed against ISAAC,
 instead of the original's `[opcode][length:1][payload]`. That means the original's
-leading size byte is **not** written вЂ” the length already lives in the frame. This
+leading size byte is **not** written — the length already lives in the frame. This
 is documented in `docs/ARCHITECTURE.md`.
 
 ### What the server does with it
@@ -253,7 +295,7 @@ trusting the store number is what found it.
 
 * A region file is **64x64** tiles, four planes.
 * The client's scene is **104x104**, so it spans up to 3x3 region files.
-* `baseX = (regionX - 6) * 8` вЂ” equivalently `playerWorldX - 48`, because the player
+* `baseX = (regionX - 6) * 8` — equivalently `playerWorldX - 48`, because the player
   always stands at scene tile 48,48.
 * World tile `x` is in region `x >> 6`; the region's corner is `regionX * 64`.
 
@@ -277,7 +319,7 @@ nothing downstream has to remember to flip it.
 
 Two nested delta streams: one for the object id, one for the position. A zero in either
 ends the current level. Both use `getSmart` (one byte below 128, otherwise a big-endian
-short minus `0x8000`) вЂ” **not** the model-delta variant, which is offset by 64 and
+short minus `0x8000`) — **not** the model-delta variant, which is offset by 64 and
 `0xC000` and walks the ids into negative numbers if used here.
 
 Collision is applied by the object's config type, because that is what decides the rule:
@@ -297,7 +339,7 @@ Collision is applied by the object's config type, because that is what decides t
    "successfully" as two definitions instead of 128.
 2. **Floor ids are one-based.** The client looks them up as `Flo.cache[id - 1]`, and
    `0` means "no floor". Reading them zero-based shifts every surface by one entry,
-   which is invisible until the grey road turns into the black dungeon stone вЂ” the two
+   which is invisible until the grey road turns into the black dungeon stone — the two
    happen to be adjacent in the table.
 3. **Colours are not RGB.** A floor's `0xRRGGBB` is converted to HSL, its lightness is
    scaled to three-quarters, and the result indexes a 65536-entry palette with a gamma
@@ -315,6 +357,16 @@ Collision is applied by the object's config type, because that is what decides t
 * **Region packets.** The client loads regions straight from disk instead of being
   sent them, which works because both sides have the cache. A client without one
   cannot play, where the original could stream the map.
+* **NPC drops and aggression.** `NpcDefinition.Drops` and
+  `NpcDefinition.Aggressive` are declared but never populated: the 317
+  `npc.dat` format has no drop table or aggression flag (those lived in each
+  server's spawn tables), so the death-drop and aggression branches in the world
+  tick are currently inert. Do not assume a loaded NPC will drop loot or attack
+  on sight.
+* **Projectile impenetrability.** As noted in section 1, the reference's
+  separate impenetrable bit tables are reduced to one `0x20000` flag and
+  `WorldMap` never sets it (`impenetrable: false`). Walking collision is ported;
+  projectile clipping is not.
 
 ## 5. Interaction sequencing
 
@@ -385,7 +437,7 @@ matters when three things are stacked on one tile.
 `RunEnabled` is read from the walk packet's trailing byte and the server applies two
 tiles per tick while energy lasts, draining 100 per step. What is still missing is
 the original's guard: it only takes the second step when the remaining path is long
-enough, and the client's own prediction does not run at two tiles per tick yet вЂ” so
+enough, and the client's own prediction does not run at two tiles per tick yet — so
 running currently makes the client one step behind per tick rather than visibly
 faster.
 
@@ -394,9 +446,28 @@ faster.
 ## 8. Path continuation
 
 The server remembers the requested destination (`Player.WalkDestination`) and
-re-paths when the 25-tile queue empties, so a long click actually arrives instead of
-stopping a tile short. The client still caps at 25 and stops, which is correct for
-the original but means a click further than 25 tiles needs a second click.
+re-paths when its waypoint queue empties. The client no longer caps a path at 25
+tiles: it keeps the full per-tile path for prediction and sends the collapsed
+corner list, capped at 25 corners (the original's rule). A 30-tile straight click
+therefore sends the full destination as its single waypoint. Only a path with
+more than 25 direction changes is truncated on the wire, at the 25th corner from
+the player.
+
+The old walk-packet guard rejected any destination more than 25 tiles from the
+player, contradicting the client and forcing a resync on a straight 30-tile
+click. It now uses `MaxWalkDistance = CollisionMap.Size - 4` (100 tiles), the
+local map's usable reach: a single request that fits in one window centred
+between the player and the destination is accepted, while a modified client
+still cannot ask to walk across the world. The bound is on the requested
+destination, not on the number of tile steps or the 25-corner wire cap.
+
+Each player's pathing and step validation use their own 104x104 collision
+window (`World.PathFinderFor`), built lazily around the player or the midpoint
+of a long request. A second player moving elsewhere can no longer replace the
+window that an in-flight walk is using. `Player.WalkTo` with a pathfinder no
+longer falls back to `WalkDirect` when `Find` returns nothing; it clears the
+destination and stands still, which removes the through-wall straight-line
+fallback and the two-tile oscillation with `ContinueWalk`.
 
 
 ## What was wrong before this port
@@ -421,3 +492,10 @@ Kept here because the same mistakes are easy to repeat.
 | Clicking an NPC on a slope walked past him | Click was unprojected to a tile; a sprite stands up from its tile |
 | NPCs standing in the river | Spawn picked random offsets without checking the terrain |
 | Grey slabs in the water | Walls were drawn without asking whether their tile is water |
+
+## Test suite
+
+At the time of this pass the suite reports **213 passed, 0 failed** with
+`--cache assets\cache317` (205 tests run standalone, 8 cache integration tests;
+the 5 live-server tests run only with `--live`, giving 218 passed against a
+running server).

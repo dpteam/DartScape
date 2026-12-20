@@ -13,14 +13,14 @@ namespace DartScape.Core.Cache
     /// is a from-scratch implementation of the reference algorithm.
     /// </para>
     /// <para>
-    /// Only decompression exists вЂ” nothing in the project ever needs to write bzip2.
+    /// Only decompression exists — nothing in the project ever needs to write bzip2.
     /// The decoder is single-shot: give it a complete stream and the known output
     /// size, get the bytes back. That is exactly how the cache format presents it.
     /// </para>
     /// <para>
     /// The implementation is deliberately literal rather than clever. Correctness here
-    /// matters far more than a few percent of speed, and the hot path вЂ” uncompressed
-    /// archives вЂ” never enters this class at all.
+    /// matters far more than a few percent of speed, and the hot path — uncompressed
+    /// archives — never enters this class at all.
     /// </para>
     /// </remarks>
     public static class Bzip2
@@ -37,7 +37,7 @@ namespace DartScape.Core.Cache
         /// marker.
         /// </summary>
         /// <remarks>
-        /// Every cache in the wild stores the compressed bytes this way вЂ” the header
+        /// Every cache in the wild stores the compressed bytes this way — the header
         /// carries no information the decoder needs beyond an upper bound on the block
         /// size, and Jagex simply dropped it. Prepending a synthetic level-9 header is
         /// therefore exactly equivalent to having received a normal stream.

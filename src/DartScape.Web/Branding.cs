@@ -13,12 +13,17 @@ namespace DartScape.Web
     /// <para>
     /// A deployment should be able to look like its owner's project without editing
     /// the stylesheet. The page links <c>brand.css</c> after <c>app.css</c>, and this
-    /// class writes the same custom-property names the themes already use, so a single
-    /// accent colour cascades through buttons, links, the top bar and the focus rings.
+    /// class writes the custom properties both surfaces already read, so one accent
+    /// colour cascades through the top bar, buttons, links and the focus rings.
+    /// </para>
+    /// <para>
+    /// The names here must be the names the stylesheets actually use. Earlier they were
+    /// not (<c>--topbar</c>, <c>--link</c>, <c>--accent-hi</c> had no reader), so setting
+    /// a brand colour changed nothing on screen.
     /// </para>
     /// <para>
     /// Everything is optional. An empty or missing section produces an empty stylesheet,
-    /// which means the stock palette вЂ” that is the documented behaviour, and it is why
+    /// which means the stock palette — that is the documented behaviour, and it is why
     /// the file can be linked unconditionally.
     /// </para>
     /// </remarks>
@@ -51,37 +56,50 @@ namespace DartScape.Web
                 return css.ToString();
             }
 
-            // Derive the missing shades from the one colour the operator gave us, so a
-            // single `accent = #c0392b` produces a coherent palette rather than one
-            // button that does not match anything.
+            // Derive the missing shade from the one colour the operator gave us, so a
+            // single `accent = #c0392b` produces a coherent pair rather than one flat
+            // button that does not match the top bar.
             if (accent != null && accentDark == null) accentDark = Shade(accent, -0.22);
+            if (accentDark != null && accent == null) accent = accentDark;
 
             foreach (string theme in new[] { "light", "dark", "oled" })
             {
-                css.Append("html[data-theme=\"").Append(theme).Append("\"]{");
+                var rule = new StringBuilder(256);
 
                 if (accent != null)
                 {
-                    css.Append("--accent:").Append(accent).Append(';');
-                    css.Append("--accent-hi:").Append(Shade(accent, 0.16)).Append(';');
-                    css.Append("--accent-lo:").Append(Shade(accent, -0.16)).Append(';');
-                    css.Append("--link:").Append(Shade(accent, -0.10)).Append(';');
-                    css.Append("--link-hi:").Append(Shade(accent, 0.10)).Append(';');
-                    css.Append("--accent-soft:").Append(Rgba(accent, 0.12)).Append(';');
+                    string chrome = accent;
+                    string chrome2 = accentDark;
+
+                    rule.Append("--accent:").Append(accent).Append(';');
+                    rule.Append("--accent-text:").Append(ContrastInk(accent)).Append(';');
+                    rule.Append("--accent-soft:").Append(Rgba(accent, 0.14)).Append(';');
+                    rule.Append("--chrome:").Append(chrome).Append(';');
+                    rule.Append("--chrome-2:").Append(chrome2).Append(';');
+                    rule.Append("--btn-primary-bg:").Append(chrome).Append(';');
+                    rule.Append("--btn-primary-bg-2:").Append(chrome2).Append(';');
                 }
 
-                if (accentDark != null)
+                // OLED is defined as true black so the panel's pixels are switched off.
+                // Any branded background or panel colour would defeat that, so those two
+                // keys are deliberately skipped for the oled theme.
+                if (!string.Equals(theme, "oled", StringComparison.Ordinal))
                 {
-                    // The top bar is the strongest visual statement on the page.
-                    css.Append("--topbar:linear-gradient(").Append(Shade(accent ?? accentDark, 0.08))
-                       .Append(", ").Append(accentDark).Append(" 55%, ").Append(Shade(accentDark, -0.12))
-                       .Append(");");
+                    if (background != null)
+                    {
+                        // body paints background-image, not just background-color, so the
+                        // gradient token has to be neutralised for the colour to show.
+                        rule.Append("--bg:").Append(background).Append(';');
+                        rule.Append("--bg-grad:none;");
+                    }
+
+                    if (panel != null) rule.Append("--panel:").Append(panel).Append(';');
                 }
 
-                if (background != null) css.Append("--bg:").Append(background).Append(';');
-                if (panel != null) css.Append("--panel:").Append(panel).Append(';');
-
-                css.AppendLine("}");
+                if (rule.Length > 0)
+                {
+                    css.Append("html[data-theme=\"").Append(theme).Append("\"]{").Append(rule).AppendLine("}");
+                }
             }
 
             return css.ToString();
@@ -119,6 +137,18 @@ namespace DartScape.Web
             }
 
             return "#" + text.ToLowerInvariant();
+        }
+
+        /// <summary>Picks black or white text so a branded fill stays readable.</summary>
+        private static string ContrastInk(string colour)
+        {
+            int r, g, b;
+            if (!TryParse(colour, out r, out g, out b)) return "#ffffff";
+
+            // Relative luminance approximation; 0.55 is the usual switch-over point for
+            // normal-size text on a saturated fill.
+            double luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            return luminance > 0.55 ? "#08131f" : "#ffffff";
         }
 
         /// <summary>Lightens (positive) or darkens (negative) a colour by a fraction.</summary>

@@ -8,6 +8,8 @@ except where noted.
 
 ## 1. Dark-humour content
 
+**Status:** not started.
+
 > «Хочу чтобы квесты были чернюморные и в целом игра такая»
 
 The world should read as grimly funny, not as a straight RuneScape clone with a
@@ -58,6 +60,8 @@ but the examine lines and NPC chatter can be written any time — they are data.
 ---
 
 ## 2. Russian language
+
+**Status:** not started.
 
 > «Хочу русский язык в игре»
 
@@ -117,11 +121,16 @@ every width calculation in the client.
 
 ## 3. De-branding
 
+**Status:** partially implemented — the web `[branding]` colours (`accent`,
+`accentDark`, `background`, `panel`) are read by `src/DartScape.Web/Branding.cs`
+and rendered into `/brand.css`; the product name, mark, titles, host and the
+other layers below are not configurable yet.
+
 > «Сделать бы дебрендирование чтобы изи было под себя переделать что нужно
 > (посмотри пример в DPT Social)»
 
 The repository should ship a neutral identity so a fork can rename the project
-without a find-and-replace across 422 occurrences.
+without a find-and-replace across 543 occurrences.
 
 ### The DPT_Social pattern, which is the model
 
@@ -143,7 +152,7 @@ missing is everything that is not a colour.
 
 | Layer | Currently | Should be |
 |---|---|---|
-| Product name | `DartScape` literal in 422 places | `[branding] name` |
+| Product name | `DartScape` literal in 543 places | `[branding] name` |
 | Logo mark | gold "D" drawn in three renderers | `[branding] mark` (1–2 chars) |
 | Window titles | `"DartScape"` in client and launcher | same setting |
 | Log file prefix | `server_`, `client_` | `<slug>_server_` etc. |
@@ -188,7 +197,7 @@ not interleaved.
 
 ## Order
 
-1. **Isometric renderer** — in progress. Without it the game does not look like
+1. **Isometric renderer** — done. Without it the game does not look like
    the game.
 2. **De-branding** — right after, while the file layout is fresh and before more
    code hard-codes the name.
@@ -200,6 +209,8 @@ not interleaved.
 ---
 
 ## 4. Full account management from the admin panel
+
+**Status:** not started.
 
 > «Полное управление аккаунтами из админки (Удаление/бан/редактирование
 > инвентаря, статов и тд и тп) и многое другое такое»
@@ -249,6 +260,8 @@ backup; "delete account" on the wrong row is not.
 ---
 
 ## 5. Maintenance mode with a whitelist
+
+**Status:** not started.
 
 > «"Сервер временно закрыт на доработку" где по вайтлист аккам тока и типа
 > статусы сервера и тд и тп»
@@ -306,6 +319,8 @@ items on the list and one of the most useful for actually running a server.
 
 ## 6. Other things worth doing (backlog, unsorted)
 
+**Status:** not started.
+
 Collected here so they are not lost, with no commitment to order.
 
 * **Player reports** — a `/report` command that writes to a file the panel reads.
@@ -326,6 +341,9 @@ Collected here so they are not lost, with no commitment to order.
 
 ## 7. Handheld port (640×480, Anbernic muOS / Mono)
 
+**Status:** not started — this is a constraint note for a future port, not a
+current work item.
+
 > «Я просто потом планирую порт на 640x480 Anbernic muOS (там Mono есть)»
 
 Not a request to start now, but it constrains decisions made today, so it belongs
@@ -341,8 +359,10 @@ here.
 * **`DartScape.Core` and `DartScape.Game` have no UI dependency at all.** The
   server and the world model can run headless on the device, or on a PC while the
   handheld is only a client.
-* **Terrain is procedural.** No map assets to ship, no cache reads needed for the
-  ground, which matters on a device with 512 MB of storage.
+* **The real landscape is loaded from the cache; the procedural heightfield is
+  only the fallback when there is no cache.** There is no extra map asset to
+  ship, but the device needs the cache files (about 11 MB) to show the real
+  world.
 
 ### What will need work
 

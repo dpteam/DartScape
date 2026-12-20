@@ -35,7 +35,6 @@ namespace DartScape.Client.Rendering
         }
 
         private readonly Dictionary<string, Entry> _cache = new Dictionary<string, Entry>(StringComparer.Ordinal);
-        private readonly List<string> _evictionOrder = new List<string>();
         private long _useCounter;
 
         private readonly Font _fontSmall;
@@ -43,6 +42,12 @@ namespace DartScape.Client.Rendering
         private readonly Font _fontBold;
         private readonly Font _fontTitle;
         private readonly StringFormat _format;
+
+        // One measuring surface for the lifetime of the renderer. Measure is called on every
+        // cache miss, every wrapped word and every overhead label each frame; allocating a
+        // Bitmap and Graphics per call was pure garbage and made text layout a GC source.
+        private readonly Bitmap _measureBitmap;
+        private readonly Graphics _measureGraphics;
 
         public FontRenderer()
         {
@@ -55,6 +60,9 @@ namespace DartScape.Client.Rendering
             _format = (StringFormat)StringFormat.GenericTypographic.Clone();
             _format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
             _format.Trimming = StringTrimming.None;
+
+            _measureBitmap = new Bitmap(1, 1);
+            _measureGraphics = Graphics.FromImage(_measureBitmap);
         }
 
         /// <summary>Text sizes the client uses.</summary>
@@ -82,11 +90,7 @@ namespace DartScape.Client.Rendering
         {
             if (string.IsNullOrEmpty(text)) return new SizeF(0, FontFor(size).Height);
 
-            using (var bitmap = new Bitmap(1, 1))
-            using (var graphics = Graphics.FromImage(bitmap))
-            {
-                return graphics.MeasureString(text, FontFor(size), int.MaxValue, _format);
-            }
+            return _measureGraphics.MeasureString(text, FontFor(size), int.MaxValue, _format);
         }
 
         /// <summary>Draws a string with the top-left corner at (<paramref name="x"/>, <paramref name="y"/>).</summary>
@@ -190,7 +194,6 @@ namespace DartScape.Client.Rendering
 
             entry = new Entry { Bitmap = bitmap, Width = width, Height = height, LastUsed = ++_useCounter };
             _cache[key] = entry;
-            _evictionOrder.Add(key);
 
             if (_cache.Count > MaxEntries) Evict();
 
@@ -213,9 +216,6 @@ namespace DartScape.Client.Rendering
                 try { entry.Bitmap.Dispose(); } catch (Exception) { }
                 _cache.Remove(key);
             }
-
-            _evictionOrder.Clear();
-            _evictionOrder.AddRange(_cache.Keys);
         }
 
         /// <summary>Drops every cached string. Called when the theme changes.</summary>
@@ -226,12 +226,13 @@ namespace DartScape.Client.Rendering
                 try { pair.Value.Bitmap.Dispose(); } catch (Exception) { }
             }
             _cache.Clear();
-            _evictionOrder.Clear();
         }
 
         public void Dispose()
         {
             Invalidate();
+            _measureGraphics.Dispose();
+            _measureBitmap.Dispose();
             _format.Dispose();
             _fontSmall.Dispose();
             _fontNormal.Dispose();

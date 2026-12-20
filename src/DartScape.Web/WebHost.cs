@@ -25,15 +25,22 @@ namespace DartScape.Web
     /// <para>
     /// The separation that matters is not process separation, it is <em>reachability</em>:
     /// the admin port is bound to the LAN and never forwarded, and every admin route is
-    /// absent from the public port вЂ” not merely unauthorised, but answering exactly like a
+    /// absent from the public port — not merely unauthorised, but answering exactly like a
     /// typo, so its shape cannot be probed.
     /// </para>
     /// </remarks>
     public sealed class WebHost : IDisposable
     {
+        private const int PublicApiBurst = 60;
+        private const int MaxTrackedAddresses = 1024;
+        private static readonly TimeSpan PublicApiWindow = TimeSpan.FromSeconds(10);
+
         private readonly World _world;
         private readonly ServerConfig _config;
         private readonly PlayerStore _store;
+
+        private readonly Func<bool> _relayOnline;
+        private readonly Func<string> _restartReason;
 
         private HttpServer _public;
         private HttpServer _admin;
@@ -43,7 +50,28 @@ namespace DartScape.Web
 
         private readonly AdminAuth _auth;
 
-        public WebHost(World world, ServerConfig config, PlayerStore store)
+        private sealed class HitWindow
+        {
+            public DateTime StartUtc;
+            public int Count;
+        }
+
+        private readonly Dictionary<string, HitWindow> _hits =
+            new Dictionary<string, HitWindow>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _hitsSync = new object();
+
+        /// <summary>
+        /// Creates the host.
+        /// </summary>
+        /// <param name="relayOnline">Reports whether the relay listener is actually up.</param>
+        /// <param name="restartReason">Describes how this process was started.</param>
+        /// <remarks>
+        /// Both probes are supplied by the server process rather than read from config:
+        /// "the relay is enabled in config.ini" and "the relay is running" are different
+        /// facts, and the status page used to report the first as if it were the second.
+        /// </remarks>
+        public WebHost(World world, ServerConfig config, PlayerStore store,
+            Func<bool> relayOnline = null, Func<string> restartReason = null)
         {
             if (world == null) throw new ArgumentNullException("world");
             if (config == null) throw new ArgumentNullException("config");
@@ -51,6 +79,8 @@ namespace DartScape.Web
             _world = world;
             _config = config;
             _store = store;
+            _relayOnline = relayOnline;
+            _restartReason = restartReason;
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
 
@@ -73,6 +103,7 @@ namespace DartScape.Web
             catch (Exception ex)
             {
                 Log.Error("Web", "Public site could not bind port {0}: {1}", _config.WebPort, ex.Message);
+                try { _public.Dispose(); } catch (Exception) { }
                 _public = null;
             }
 
@@ -84,6 +115,7 @@ namespace DartScape.Web
             catch (Exception ex)
             {
                 Log.Error("Web", "Admin panel could not bind port {0}: {1}", _config.AdminPort, ex.Message);
+                try { _admin.Dispose(); } catch (Exception) { }
                 _admin = null;
             }
         }
@@ -95,19 +127,25 @@ namespace DartScape.Web
             ApplySecurityHeaders(response, false);
 
             string path = request.Path ?? "/";
+            string clientIp = ClientIp(request, true);
 
             // Admin routes do not exist here. Answering 404 (rather than 403) means an
             // attacker learns nothing about whether the admin surface is enabled.
             if (path.StartsWith("/api/admin", StringComparison.OrdinalIgnoreCase))
             {
-                Log.Info("Web", "Admin API probed on the public port from {0}.", ClientIp(request));
+                Log.Info("Web", "Admin API probed on the public port from {0}.", clientIp);
                 response.Error(404, "unknown-endpoint", "No such endpoint.");
                 return true;
             }
 
             if (path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase))
             {
-                return PublicApi.Handle(_world, _config, _store, request, response, ClientIp(request));
+                // Every public endpoint builds and serialises the whole status model, so an
+                // unauthenticated flood is real CPU. One bucket per forwarded client.
+                if (!AllowPublicApi(clientIp, response)) return true;
+
+                return PublicApi.Handle(_world, _config, _store, request, response, clientIp,
+                    _relayOnline, _restartReason);
             }
 
             // Generated per request from the config, so it is never stale and never a
@@ -115,9 +153,7 @@ namespace DartScape.Web
             // palette rather than a console error.
             if (string.Equals(path, "/brand.css", StringComparison.OrdinalIgnoreCase))
             {
-                response.ContentType = "text/css; charset=utf-8";
-                response.Body = System.Text.Encoding.UTF8.GetBytes(Branding.BuildStylesheet(_config));
-                response.SetHeader("Cache-Control", "no-cache, must-revalidate");
+                ServeBranding(response, _config);
                 return true;
             }
 
@@ -140,6 +176,73 @@ namespace DartScape.Web
             return true;
         }
 
+        private static void ServeBranding(HttpResponse response, ServerConfig config)
+        {
+            response.ContentType = "text/css; charset=utf-8";
+            response.Body = Encoding.UTF8.GetBytes(Branding.BuildStylesheet(config));
+            response.SetHeader("Cache-Control", "no-cache, must-revalidate");
+        }
+
+        private bool AllowPublicApi(string address, HttpResponse response)
+        {
+            DateTime now = DateTime.UtcNow;
+
+            lock (_hitsSync)
+            {
+                HitWindow window;
+
+                if (!_hits.TryGetValue(address, out window))
+                {
+                    if (_hits.Count >= MaxTrackedAddresses)
+                    {
+                        PruneHits(now);
+                        if (_hits.Count >= MaxTrackedAddresses)
+                        {
+                            // Full even after pruning: fall through to one shared bucket so
+                            // a flood of forged addresses cannot buy unlimited requests.
+                            address = "*";
+                        }
+                    }
+
+                    if (!_hits.TryGetValue(address, out window))
+                    {
+                        window = new HitWindow { StartUtc = now };
+                        _hits[address] = window;
+                    }
+                }
+
+                if (now - window.StartUtc >= PublicApiWindow)
+                {
+                    window.StartUtc = now;
+                    window.Count = 0;
+                }
+
+                if (window.Count >= PublicApiBurst)
+                {
+                    double retry = PublicApiWindow.TotalSeconds - (now - window.StartUtc).TotalSeconds;
+                    int seconds = (int)Math.Ceiling(Math.Max(1, retry));
+                    response.SetHeader("Retry-After", seconds.ToString(CultureInfo.InvariantCulture));
+                    response.Error(429, "rate-limited", "Too many requests; slow down.");
+                    return false;
+                }
+
+                window.Count++;
+                return true;
+            }
+        }
+
+        private void PruneHits(DateTime now)
+        {
+            var dead = new List<string>();
+
+            foreach (KeyValuePair<string, HitWindow> pair in _hits)
+            {
+                if (now - pair.Value.StartUtc >= PublicApiWindow) dead.Add(pair.Key);
+            }
+
+            foreach (string key in dead) _hits.Remove(key);
+        }
+
         // -- admin ------------------------------------------------------------
 
         private bool HandleAdmin(HttpRequest request, HttpResponse response)
@@ -147,7 +250,11 @@ namespace DartScape.Web
             ApplySecurityHeaders(response, true);
 
             string path = request.Path ?? "/";
-            string clientIp = ClientIp(request);
+
+            // Never honour forwarded headers on the admin port. An operator can reach it
+            // directly from any LAN machine, so a spoofed X-Forwarded-For there would
+            // bypass both the private-only check and the per-address token lockout.
+            string clientIp = ClientIp(request, false);
 
             // Refuse non-private addresses before touching authentication at all.
             if (!_auth.IsAddressAllowed(clientIp))
@@ -162,6 +269,12 @@ namespace DartScape.Web
                 if (!_auth.Authenticate(request, clientIp, response)) return true;
 
                 return AdminApi.Handle(_world, _config, _store, request, response, clientIp);
+            }
+
+            if (string.Equals(path, "/brand.css", StringComparison.OrdinalIgnoreCase))
+            {
+                ServeBranding(response, _config);
+                return true;
             }
 
             if (path == "/" || path.Length == 0)
@@ -181,16 +294,22 @@ namespace DartScape.Web
         /// <summary>
         /// Resolves the client address, honouring proxy headers only from trusted sources.
         /// </summary>
+        /// <param name="allowProxy">
+        /// <c>false</c> on the admin port: nothing sits in front of it, so no header can
+        /// be trusted there and every one is ignored.
+        /// </param>
         /// <remarks>
         /// Nginx Proxy Manager sits in front of the public site, so the socket address is
         /// always the proxy. The header chain is walked right to left and the first address
-        /// that is not itself a trusted proxy wins вЂ” the standard, correct algorithm. A
-        /// stranger's <c>X-Forwarded-For</c> is ignored entirely.
+        /// that is not itself a trusted proxy wins — the standard, correct algorithm. A
+        /// stranger's <c>X-Forwarded-For</c> is ignored entirely. By default only loopback
+        /// is trusted as a proxy; anything else has to be listed in <c>[web] trustedProxies</c>.
         /// </remarks>
-        private string ClientIp(HttpRequest request)
+        private string ClientIp(HttpRequest request, bool allowProxy)
         {
             string peer = request.RemoteAddress ?? "0.0.0.0";
 
+            if (!allowProxy) return peer;
             if (!_config.TrustProxyHeaders) return peer;
             if (!IsTrustedProxy(peer)) return peer;
 
@@ -245,7 +364,8 @@ namespace DartScape.Web
             _admin = null;
         }
 
-        private static void ApplySecurityHeaders(HttpResponse response, bool isAdmin)        {
+        private static void ApplySecurityHeaders(HttpResponse response, bool isAdmin)
+        {
             response.SetHeader("X-Content-Type-Options", "nosniff");
             response.SetHeader("X-Frame-Options", "SAMEORIGIN");
             response.SetHeader("Referrer-Policy", "no-referrer");
@@ -256,16 +376,22 @@ namespace DartScape.Web
                 response.SetHeader("Cache-Control", "no-store");
             }
 
-            // Font Awesome comes from cdnjs; nothing else is allowed to load remotely.
-            response.SetHeader("Content-Security-Policy",
+            // Font Awesome comes from cdnjs on the public site; the admin panel uses no
+            // remote assets at all, so it does not get that allowance. frame-ancestors and
+            // object-src close two gaps the old policy left: framing and plugin embedding.
+            string csp =
                 "default-src 'self'; " +
-                "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; " +
-                "font-src 'self' https://cdnjs.cloudflare.com data:; " +
+                "style-src 'self' 'unsafe-inline'" + (isAdmin ? "" : " https://cdnjs.cloudflare.com") + "; " +
+                "font-src 'self' data:" + (isAdmin ? "" : " https://cdnjs.cloudflare.com") + "; " +
                 "img-src 'self' data:; " +
                 "script-src 'self'; " +
                 "connect-src 'self'; " +
+                "object-src 'none'; " +
+                "frame-ancestors 'self'; " +
                 "form-action 'self'; " +
-                "base-uri 'self'");
+                "base-uri 'self'";
+
+            response.SetHeader("Content-Security-Policy", csp);
         }
     }
 
@@ -314,7 +440,15 @@ namespace DartScape.Web
             return (networkBytes[fullBytes] & mask) == (candidateBytes[fullBytes] & mask);
         }
 
-        /// <summary>True for RFC1918 / loopback / link-local addresses.</summary>
+        /// <summary>
+        /// True for RFC1918 / loopback / link-local addresses.
+        /// </summary>
+        /// <remarks>
+        /// Deliberately excludes <c>0.0.0.0</c> (an unspecified source, not a LAN address)
+        /// and <c>100.64.0.0/10</c> (carrier-grade NAT space, which spans the public
+        /// internet, not the operator's local network). Treating either as private let a
+        /// remote peer pass the admin panel's private-only gate.
+        /// </remarks>
         public static bool IsPrivate(string address)
         {
             return Contains("127.0.0.0/8", address) ||
@@ -322,9 +456,7 @@ namespace DartScape.Web
                    Contains("172.16.0.0/12", address) ||
                    Contains("192.168.0.0/16", address) ||
                    Contains("169.254.0.0/16", address) ||
-                   Contains("100.64.0.0/10", address) ||
                    address == "::1" ||
-                   address == "0.0.0.0" ||
                    address == "::ffff:127.0.0.1";
         }
     }
@@ -339,9 +471,17 @@ namespace DartScape.Web
     /// </remarks>
     public sealed class AdminAuth
     {
-        private const int MaxFailures = 10;
-        private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(5);
-        private static readonly TimeSpan BlockDuration = TimeSpan.FromMinutes(5);
+        /// <summary>Failed attempts inside one window before an address is blocked.</summary>
+        public const int MaxFailures = 10;
+
+        /// <summary>How long failures count toward the limit.</summary>
+        public static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(5);
+
+        /// <summary>How long a blocked address stays blocked.</summary>
+        public static readonly TimeSpan BlockDuration = TimeSpan.FromMinutes(5);
+
+        /// <summary>Upper bound on tracked addresses, so a spoofed flood cannot grow the table.</summary>
+        public const int MaxTrackedAddresses = 1024;
 
         private readonly string _token;
         private readonly bool _privateOnly;
@@ -350,6 +490,7 @@ namespace DartScape.Web
             new Dictionary<string, FailureRecord>(StringComparer.OrdinalIgnoreCase);
 
         private readonly object _sync = new object();
+        private DateTime _lastPruneUtc = DateTime.MinValue;
 
         private sealed class FailureRecord
         {
@@ -371,10 +512,20 @@ namespace DartScape.Web
             return Cidr.IsPrivate(address ?? string.Empty);
         }
 
+        /// <summary>Number of addresses currently tracked for lockout.</summary>
+        public int TrackedAddresses
+        {
+            get { lock (_sync) return _failures.Count; }
+        }
+
         /// <summary>
         /// Checks the bearer token. Writes an error response and returns <c>false</c> when
         /// the request must not proceed.
         /// </summary>
+        /// <remarks>
+        /// The 10th failed attempt still gets 401; the address is blocked from that moment
+        /// and every request after it gets 429 until <see cref="BlockDuration"/> passes.
+        /// </remarks>
         public bool Authenticate(HttpRequest request, string clientIp, HttpResponse response)
         {
             if (string.IsNullOrEmpty(_token))
@@ -413,12 +564,16 @@ namespace DartScape.Web
 
         private bool IsBlocked(string address)
         {
+            DateTime now = DateTime.UtcNow;
+
             lock (_sync)
             {
+                PruneExpired(now);
+
                 FailureRecord record;
                 if (!_failures.TryGetValue(address, out record)) return false;
 
-                if (record.BlockedUntilUtc > DateTime.UtcNow) return true;
+                if (record.BlockedUntilUtc > now) return true;
 
                 if (record.BlockedUntilUtc != DateTime.MinValue)
                 {
@@ -431,26 +586,38 @@ namespace DartScape.Web
 
         private void RegisterFailure(string address)
         {
+            DateTime now = DateTime.UtcNow;
+
             lock (_sync)
             {
+                PruneExpired(now);
+
                 FailureRecord record;
                 if (!_failures.TryGetValue(address, out record))
                 {
-                    record = new FailureRecord { FirstUtc = DateTime.UtcNow };
+                    if (_failures.Count >= MaxTrackedAddresses)
+                    {
+                        // Still full: make room by dropping the oldest entry. Refusing to
+                        // track is worse than forgetting a stale record — it would turn the
+                        // lockout off exactly while someone is spraying failures.
+                        EvictOldest();
+                    }
+
+                    record = new FailureRecord { FirstUtc = now };
                     _failures[address] = record;
                 }
 
-                if (DateTime.UtcNow - record.FirstUtc > FailureWindow)
+                if (now - record.FirstUtc > FailureWindow)
                 {
                     record.Count = 0;
-                    record.FirstUtc = DateTime.UtcNow;
+                    record.FirstUtc = now;
                 }
 
                 record.Count++;
 
                 if (record.Count >= MaxFailures)
                 {
-                    record.BlockedUntilUtc = DateTime.UtcNow + BlockDuration;
+                    record.BlockedUntilUtc = now + BlockDuration;
                     Log.Warning("Web", "Admin access from {0} blocked for {1} minutes.", address, BlockDuration.TotalMinutes);
                 }
             }
@@ -462,6 +629,48 @@ namespace DartScape.Web
             {
                 _failures.Remove(address);
             }
+        }
+
+        /// <summary>Drops records whose failure window and block have both expired.</summary>
+        /// <remarks>
+        /// Entries that never reached the limit used to stay in the dictionary forever, so
+        /// a slow trickle of guesses from rotating addresses grew it without bound.
+        /// </remarks>
+        private void PruneExpired(DateTime now)
+        {
+            if (_failures.Count == 0) return;
+            if (now - _lastPruneUtc < TimeSpan.FromSeconds(30) && _failures.Count < MaxTrackedAddresses) return;
+
+            _lastPruneUtc = now;
+            var dead = new List<string>();
+
+            foreach (KeyValuePair<string, FailureRecord> pair in _failures)
+            {
+                FailureRecord record = pair.Value;
+                bool blockDone = record.BlockedUntilUtc <= now;
+                bool windowDone = now - record.FirstUtc > FailureWindow;
+
+                if (blockDone && windowDone) dead.Add(pair.Key);
+            }
+
+            foreach (string key in dead) _failures.Remove(key);
+        }
+
+        private void EvictOldest()
+        {
+            string oldestKey = null;
+            DateTime oldest = DateTime.MaxValue;
+
+            foreach (KeyValuePair<string, FailureRecord> pair in _failures)
+            {
+                if (pair.Value.FirstUtc < oldest || oldestKey == null)
+                {
+                    oldest = pair.Value.FirstUtc;
+                    oldestKey = pair.Key;
+                }
+            }
+
+            if (oldestKey != null) _failures.Remove(oldestKey);
         }
     }
 }

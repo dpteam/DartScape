@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -62,8 +62,8 @@ namespace DartScape.Core.Diagnostics
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Records travel through <see cref="Trace"/> вЂ” the same channel the rest of the
-    /// .NET Framework uses вЂ” so any listener added by a host (debugger, console,
+    /// Records travel through <see cref="Trace"/> — the same channel the rest of the
+    /// .NET Framework uses — so any listener added by a host (debugger, console,
     /// custom) sees them too. Registration happens in code, never through App.config.
     /// </para>
     /// <para>
@@ -233,7 +233,7 @@ namespace DartScape.Core.Diagnostics
             }
             catch (Exception)
             {
-                // Flush must never throw вЂ” we may already be unwinding a crash.
+                // Flush must never throw — we may already be unwinding a crash.
             }
         }
 

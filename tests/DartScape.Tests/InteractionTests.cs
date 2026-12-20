@@ -12,7 +12,7 @@ namespace DartScape.Tests
     /// <remarks>
     /// The bug these encode is specific and was visible in play: clicking a farmer answered
     /// "You can't attack that", because the client assumed option one meant attack. It does not
-    /// вЂ” option one is whatever the NPC's definition lists first, and for most townsfolk that
+    /// — option one is whatever the NPC's definition lists first, and for most townsfolk that
     /// is "Talk-to".
     /// </remarks>
     public static class InteractionTests

@@ -26,11 +26,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # package.ps1 derives the version from `git describe --tags --exact-match`.
+          fetch-depth: 0
 
       - name: Set up .NET SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
+          cache: true
 
       - name: Show SDK info
         run: dotnet --info
@@ -127,17 +131,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-results-${{ github.sha }}
-          path: |
-            tests/**/TestResults/**
-            artifacts/test/**
-          if-no-files-found: ignore
-          retention-days: 14
-
   release:
     name: Publish release
     needs: build
@@ -149,6 +142,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download full distribution
         uses: actions/download-artifact@v4

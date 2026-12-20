@@ -59,6 +59,9 @@ namespace DartScape.Server
         private static readonly ManualResetEventSlim Shutdown = new ManualResetEventSlim(false);
         private static TcpListener _listener;
 
+        /// <summary>How this process was started, derived from the shutdown marker.</summary>
+        private static string _restartReason = "unknown";
+
         public static int Main(string[] args)
         {
             // Logging comes first so that even a configuration failure is recorded.
@@ -89,6 +92,11 @@ namespace DartScape.Server
         private static int Run(string[] args)
         {
             Config = ServerConfig.Load(AppDomain.CurrentDomain.BaseDirectory);
+
+            // The previous process leaves a marker only when it shut down through the
+            // normal path. Its presence is the difference between "clean shutdown" and
+            // "crashed or was restarted by the watchdog", which the status page reports.
+            _restartReason = ReadRestartReason();
 
             // Re-apply logging settings now that the config is known.
             Log.Configure("server", new LogOptions
@@ -165,12 +173,18 @@ namespace DartScape.Server
             }
 
             Log.Info("Server", "Listening on {0}:{1}.", Config.Bind, Config.Port);
-            Log.Info("Server", "Admin token: {0}", Config.AdminToken);
+
+            // The admin token goes to the console only. Log.Info reaches the log file and
+            // the admin log ring buffer, which config.example.ini, DEPLOYMENT.md and
+            // WEB-API.md all say must never contain it.
+            Console.WriteLine("Admin token: " + Config.AdminToken);
 
             // --- web service ---------------------------------------------------
             try
             {
-                Web = new Web.WebHost(World, Config, Store);
+                Web = new Web.WebHost(World, Config, Store,
+                    () => Relay != null && Relay.IsRunning,
+                    () => _restartReason);
                 Web.Start();
             }
             catch (Exception ex)
@@ -196,7 +210,7 @@ namespace DartScape.Server
 
             Log.Info("Server", "Press Ctrl+C to stop.");
 
-            var loginService = new LoginService(key, Config.Revision);
+            var loginService = new LoginService(key, Config.Revision, Config.LoginThrottleMs);
 
             var acceptThread = new Thread(() => AcceptLoop(loginService))
             {
@@ -228,21 +242,92 @@ namespace DartScape.Server
             Shutdown.Wait();
 
             Log.Info("Server", "Shutting down...");
-            Stop();
+
+            // Stop accepting new work first, then stop and join the tick thread BEFORE
+            // saving. Previously SaveAll ran while the tick was still mutating players, so
+            // saves raced the simulation. Session disconnects are deferred until after the
+            // save too: with the world stopped their Close skips world access/saving.
+            try { if (_listener != null) _listener.Stop(); } catch (Exception) { }
+            try { if (Web != null) Web.Dispose(); } catch (Exception) { }
+            try { if (Relay != null) Relay.Dispose(); } catch (Exception) { }
+
+            World.Stop();
+
+            if (!tickThread.Join(5000))
+            {
+                Log.Warning("Server", "The tick thread did not stop within 5 seconds.");
+            }
+
+            // The console thread can still be blocked in Console.ReadLine on a Ctrl+C
+            // shutdown, but every command it runs is queued on the tick; with the tick
+            // stopped RunOnTick refuses, so it cannot mutate or save world state.
+            if (consoleThread.IsAlive && !consoleThread.Join(500))
+            {
+                Log.Debug("Server", "Console thread is still waiting for input; commands are disabled.");
+            }
 
             int saved = Store.SaveAll(World);
             Log.Info("Server", "Saved {0} character(s).", saved);
+
+            DisconnectAllSessions("server shutting down");
+
+            if (Cache != null)
+            {
+                try { Cache.Dispose(); } catch (Exception) { }
+                Cache = null;
+            }
+
+            WriteRestartMarker();
+
             Log.Shutdown();
             return 0;
         }
 
-        private static void Stop()
+        /// <summary>Path of the marker the next start reads to know this one stopped cleanly.</summary>
+        private static string RestartMarkerPath()
         {
-            try { if (_listener != null) _listener.Stop(); } catch (Exception) { }
+            return Config.Resolve(Path.Combine(Config.DataDir, "last-shutdown.txt"));
+        }
 
-            try { if (Web != null) Web.Dispose(); } catch (Exception) { }
-            try { if (Relay != null) Relay.Dispose(); } catch (Exception) { }
+        private static string ReadRestartReason()
+        {
+            try
+            {
+                string path = RestartMarkerPath();
+                if (!File.Exists(path)) return "previous process did not shut down cleanly (first start, crash or watchdog restart)";
 
+                string stamp = File.ReadAllText(path).Trim();
+                File.Delete(path);
+
+                return stamp.Length == 0
+                    ? "clean shutdown"
+                    : "clean shutdown at " + stamp;
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Server", "Could not read the restart marker: {0}", ex.Message);
+                return "unknown";
+            }
+        }
+
+        private static void WriteRestartMarker()
+        {
+            try
+            {
+                string path = RestartMarkerPath();
+                string directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+
+                File.WriteAllText(path, DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture));
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Server", "Could not write the restart marker: {0}", ex.Message);
+            }
+        }
+
+        private static void DisconnectAllSessions(string reason)
+        {
             List<GameSession> sessions;
             lock (SessionLock)
             {
@@ -251,13 +336,7 @@ namespace DartScape.Server
 
             foreach (GameSession session in sessions)
             {
-                try { session.Disconnect("server shutting down"); } catch (Exception) { }
-            }
-
-            if (Cache != null)
-            {
-                try { Cache.Dispose(); } catch (Exception) { }
-                Cache = null;
+                try { session.Disconnect(reason); } catch (Exception) { }
             }
         }
 
@@ -301,21 +380,9 @@ namespace DartScape.Server
                     return;
                 }
 
-                int online;
-                lock (SessionLock) { online = Sessions.Count; }
-
-                if (online >= Config.MaxPlayers)
-                {
-                    Log.Warning("Server", "Refusing connection: world full ({0}).", online);
-                    try
-                    {
-                        client.GetStream().WriteByte(7);        // world full
-                        client.Close();
-                    }
-                    catch (Exception) { }
-                    continue;
-                }
-
+                // The world-full refusal is handled after the login handshake so the
+                // client receives a real status code (7) instead of a stray byte before
+                // the greeting, which it reported as "server closed the connection".
                 var session = new GameSession(client.Client, World, Config, loginService, Store);
 
                 lock (SessionLock)
@@ -411,16 +478,30 @@ namespace DartScape.Server
 
                 if (string.Equals(line, "save", StringComparison.OrdinalIgnoreCase))
                 {
-                    int saved = Store.SaveAll(World);
-                    Console.WriteLine("Saved {0} character(s).", saved);
+                    int saved = 0;
+                    bool ok = World.RunOnTick(() => { saved = Store.SaveAll(World); }, 5000);
+                    Console.WriteLine(ok ? "Saved " + saved + " character(s)." : "The world did not process the save in time.");
                     continue;
                 }
 
-                // Anything else is a command run with console (full) privileges.
-                CommandDispatcher.Result result =
-                    CommandDispatcher.Execute(World, null, line);
+                // Anything else is a command run with console (full) privileges. Commands
+                // mutate world state, so they are queued on the tick like packets rather
+                // than run directly on the console thread.
+                CommandDispatcher.Result result = null;
+                bool completed = World.RunOnTick(
+                    () => { result = CommandDispatcher.Execute(World, null, line); },
+                    3000);
 
-                foreach (string output in result.Lines) Console.WriteLine(output);
+                if (!completed)
+                {
+                    Console.WriteLine("The world did not process the command in time.");
+                    continue;
+                }
+
+                if (result != null)
+                {
+                    foreach (string output in result.Lines) Console.WriteLine(output);
+                }
             }
         }
 

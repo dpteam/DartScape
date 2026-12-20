@@ -9,27 +9,47 @@ using DartScape.Game;
 
 namespace DartScape.Game.Data
 {
+    /// <summary>Why an account or character could not be opened, when it was not simply missing.</summary>
+    public enum AccountFailure
+    {
+        None = 0,
+        /// <summary>No account and registration is disabled.</summary>
+        Unknown = 1,
+        /// <summary>The account exists and the password does not match.</summary>
+        BadPassword = 2,
+        /// <summary>A file exists but could not be read; it must not be overwritten with defaults.</summary>
+        Unreadable = 3
+    }
+
     /// <summary>
     /// Loads and saves player characters.
     /// </summary>
     /// <remarks>
     /// <para>
     /// Persistence is deliberately boring: one INI-shaped text file per account under
-    /// <c>data/characters</c>, written to a temporary file and then renamed, so a power
-    /// cut during a save leaves the previous good file intact. A database would be
-    /// nicer at ten thousand accounts and considerably worse at ten, and this project
-    /// is one world on one machine.
+    /// <c>data/characters</c>, written to a temporary file and then swapped in with
+    /// <see cref="File.Replace"/>, so a power cut or a failed save leaves the previous good
+    /// file intact. A database would be nicer at ten thousand accounts and considerably
+    /// worse at ten, and this project is one world on one machine.
     /// </para>
     /// <para>
     /// Accounts and characters live in the same file because there is exactly one
-    /// character per account in this game вЂ” no character-select screen, no shared bank
+    /// character per account in this game — no character-select screen, no shared bank
     /// to reconcile.
+    /// </para>
+    /// <para>
+    /// A character file that exists but cannot be read is treated as an error, not as a
+    /// missing file. Falling back to empty defaults on a transient read error let the next
+    /// logout overwrite the real character with that empty one.
     /// </para>
     /// </remarks>
     public sealed class PlayerStore
     {
         private readonly string _characterDir;
         private readonly string _accountDir;
+        private readonly int _startX;
+        private readonly int _startY;
+        private readonly int _startPlane;
         private readonly object _sync = new object();
         private readonly Dictionary<string, int> _privileges = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
@@ -40,6 +60,9 @@ namespace DartScape.Game.Data
             string root = config.Resolve(config.DataDir);
             _characterDir = Path.Combine(root, "characters");
             _accountDir = Path.Combine(root, "accounts");
+            _startX = config.StartX;
+            _startY = config.StartY;
+            _startPlane = config.StartPlane;
 
             Directory.CreateDirectory(_characterDir);
             Directory.CreateDirectory(_accountDir);
@@ -83,7 +106,10 @@ namespace DartScape.Game.Data
 
             IniConfig account = IniConfig.Load(AccountPath(nameKey));
             account.Set("account.privilege", privilege.ToString());
-            account.Save();
+            if (!account.Save())
+            {
+                Log.Warning("Store", "Could not persist privilege for {0}.", nameKey);
+            }
         }
 
         private string AccountPath(string nameKey)
@@ -96,14 +122,32 @@ namespace DartScape.Game.Data
             return Path.Combine(_characterDir, SafeName(nameKey) + ".ini");
         }
 
+        /// <summary>
+        /// Maps a normalised name to a file name injectively.
+        /// </summary>
+        /// <remarks>
+        /// The old mapping collapsed spaces, hyphens and underscores all to <c>_</c>, so
+        /// "dart power", "dart-power" and "dart_power" resolved to the same character file
+        /// and could overwrite each other. Letters, digits and the underscore keep their
+        /// own safe representation (so existing simple accounts keep their files); every
+        /// other character is escaped as <c>~</c> followed by its four hex digits. Since
+        /// <c>~</c> is never emitted literally, the encoding is one-to-one.
+        /// </remarks>
         private static string SafeName(string nameKey)
         {
-            // The name has already been validated to letters/digits/space/-/_, but a
-            // file name still should not contain spaces or separators.
-            var sb = new System.Text.StringBuilder(nameKey.Length);
-            foreach (char c in nameKey)
+            var sb = new System.Text.StringBuilder(nameKey.Length + 8);
+            foreach (char raw in nameKey)
             {
-                sb.Append(char.IsLetterOrDigit(c) ? char.ToLowerInvariant(c) : '_');
+                char c = char.ToLowerInvariant(raw);
+
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')
+                {
+                    sb.Append(c);
+                }
+                else
+                {
+                    sb.Append('~').Append(((int)c).ToString("x4"));
+                }
             }
             return sb.ToString();
         }
@@ -115,38 +159,122 @@ namespace DartScape.Game.Data
         /// <returns>The player, or <c>null</c> when the login must be refused.</returns>
         public Player LoadOrCreate(string name, string password, out bool created)
         {
+            AccountFailure failure;
+            return LoadOrCreate(name, password, out created, out failure);
+        }
+
+        /// <summary>
+        /// Loads the character for <paramref name="name"/>, reporting why a refusal happened.
+        /// </summary>
+        public Player LoadOrCreate(string name, string password, out bool created, out AccountFailure failure)
+        {
             created = false;
+            failure = AccountFailure.None;
+
+            if (!VerifyOrCreateAccount(name, password, out created, out failure)) return null;
+            return LoadPlayer(name, created, out failure);
+        }
+
+        /// <summary>
+        /// Verifies the password (or creates the account when missing and allowed) without
+        /// loading the character yet.
+        /// </summary>
+        /// <remarks>
+        /// Split from loading so a duplicate login can verify credentials, evict and save
+        /// the old session, and only then read the character file — reading first would
+        /// load stale on-disk state and lose the old session's unsaved progress. A wrong
+        /// password must never kick the legitimate player.
+        /// </remarks>
+        public bool VerifyOrCreateAccount(string name, string password, out bool created, out AccountFailure failure)
+        {
+            created = false;
+            failure = AccountFailure.None;
 
             string display = TextEncoding.DisplayName(name);
             string key = TextEncoding.NormaliseName(name);
-            if (string.IsNullOrEmpty(key)) return null;
-
-            string accountPath = AccountPath(key);
-            string characterPath = CharacterPath(key);
+            if (string.IsNullOrEmpty(key))
+            {
+                failure = AccountFailure.Unknown;
+                return false;
+            }
 
             lock (_sync)
             {
+                string accountPath = AccountPath(key);
                 bool accountExists = File.Exists(accountPath);
 
                 if (!accountExists)
                 {
-                    if (!AllowRegistration) return null;
+                    if (!AllowRegistration)
+                    {
+                        failure = AccountFailure.Unknown;
+                        return false;
+                    }
 
-                    if (!CreateAccount(key, display, password)) return null;
+                    if (!CreateAccount(key, display, password))
+                    {
+                        failure = AccountFailure.Unreadable;
+                        return false;
+                    }
+
                     created = true;
                     Log.Info("Store", "Created account '{0}'.", display);
-                }
-                else
-                {
-                    IniConfig account = IniConfig.Load(accountPath);
-                    string storedHash = account.GetString("account.password", "");
-                    if (!PasswordHasher.Verify(password, storedHash))
-                    {
-                        Log.Info("Store", "Wrong password for '{0}'.", display);
-                        return null;
-                    }
+                    return true;
                 }
 
+                if (!IsReadableFile(accountPath))
+                {
+                    Log.Warning("Store", "Account file for '{0}' is unreadable; refusing login rather than overwriting it.", display);
+                    failure = AccountFailure.Unreadable;
+                    return false;
+                }
+
+                IniConfig account = IniConfig.Load(accountPath);
+                string storedHash = account.GetString("account.password", "");
+                if (string.IsNullOrEmpty(storedHash))
+                {
+                    Log.Warning("Store", "Account file for '{0}' has no password hash; refusing login.", display);
+                    failure = AccountFailure.Unreadable;
+                    return false;
+                }
+
+                if (!PasswordHasher.Verify(password, storedHash))
+                {
+                    Log.Info("Store", "Wrong password for '{0}'.", display);
+                    failure = AccountFailure.BadPassword;
+                    return false;
+                }
+
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Loads the character for an account whose credentials have already been checked.
+        /// </summary>
+        /// <returns>The player, or <c>null</c> when the character file is unreadable.</returns>
+        public Player LoadPlayer(string name, bool created, out AccountFailure failure)
+        {
+            failure = AccountFailure.None;
+
+            string display = TextEncoding.DisplayName(name);
+            string key = TextEncoding.NormaliseName(name);
+            if (string.IsNullOrEmpty(key))
+            {
+                failure = AccountFailure.Unknown;
+                return null;
+            }
+
+            lock (_sync)
+            {
+                string accountPath = AccountPath(key);
+                if (!File.Exists(accountPath) || !IsReadableFile(accountPath))
+                {
+                    failure = AccountFailure.Unreadable;
+                    return null;
+                }
+
+                string characterPath = CharacterPath(key);
                 var player = new Player
                 {
                     Name = display,
@@ -156,15 +284,20 @@ namespace DartScape.Game.Data
 
                 if (File.Exists(characterPath))
                 {
-                    LoadCharacter(player, characterPath);
+                    if (!ReadCharacter(player, characterPath))
+                    {
+                        failure = AccountFailure.Unreadable;
+                        return null;
+                    }
+                    player.HasSavedCharacter = true;
                 }
                 else
                 {
                     ApplyStarterState(player);
                 }
 
-                IniConfig accountForPrivilege = IniConfig.Load(accountPath);
-                player.Privilege = accountForPrivilege.GetInt("account.privilege", 0);
+                IniConfig account = IniConfig.Load(accountPath);
+                player.Privilege = account.GetInt("account.privilege", 0);
                 _privileges[key] = player.Privilege;
 
                 return player;
@@ -184,23 +317,91 @@ namespace DartScape.Game.Data
             _allowRegistration = allow;
         }
 
-        private bool CreateAccount(string key, string display, string password)
+        /// <summary>
+        /// True when an existing file can actually be read. A zero-length file is treated
+        /// as damaged rather than as an empty character/account, because loading defaults
+        /// and saving on logout would destroy whatever the file was meant to hold.
+        /// </summary>
+        private static bool IsReadableFile(string path)
         {
             try
             {
-                var account = IniConfig.Create(AccountPath(key));
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length == 0) return false;
+
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    var buffer = new byte[1024];
+                    while (stream.Read(buffer, 0, buffer.Length) > 0)
+                    {
+                    }
+                }
+
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private bool CreateAccount(string key, string display, string password)
+        {
+            string path = AccountPath(key);
+            string temporary = path + ".tmp";
+
+            try
+            {
+                var account = IniConfig.Create(temporary);
                 account.Set("account.name", display);
                 account.Set("account.key", key);
                 account.Set("account.password", PasswordHasher.Hash(password));
                 account.Set("account.privilege", "0");
                 account.Set("account.createdAt", DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss"));
-                account.Save();
+
+                if (!account.Save())
+                {
+                    DeleteTemporary(temporary);
+                    return false;
+                }
+
+                SwapIntoPlace(temporary, path);
                 return true;
             }
             catch (Exception ex)
             {
+                DeleteTemporary(temporary);
                 Log.Exception("Store", ex, "Could not create account " + key);
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// Swaps a fully written temporary file into place. Never deletes the only good copy
+        /// first: <see cref="File.Replace"/> replaces atomically when the destination exists,
+        /// and a failure leaves the old file untouched for the caller's cleanup.
+        /// </summary>
+        private static void SwapIntoPlace(string temporary, string destination)
+        {
+            if (File.Exists(destination))
+            {
+                File.Replace(temporary, destination, null);
+            }
+            else
+            {
+                File.Move(temporary, destination);
+            }
+        }
+
+        private static void DeleteTemporary(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch (Exception)
+            {
+                // Best effort; the temp file is not the good copy.
             }
         }
 
@@ -220,14 +421,32 @@ namespace DartScape.Game.Data
 
         // -- serialisation ----------------------------------------------------
 
-        private static void LoadCharacter(Player player, string path)
+        /// <summary>
+        /// Reads a saved character into <paramref name="player"/>.
+        /// </summary>
+        /// <returns><c>false</c> when the file is unreadable or damaged.</returns>
+        private bool ReadCharacter(Player player, string path)
         {
+            if (!IsReadableFile(path))
+            {
+                Log.Warning("Store", "Character file {0} could not be read; refusing to load it.", path);
+                return false;
+            }
+
             IniConfig file = IniConfig.Load(path);
 
+            // A readable file without even the character's name is not a valid save. Refuse
+            // it instead of loading defaults that the next logout would persist over it.
+            if (string.IsNullOrEmpty(file.GetString("character.name", null)))
+            {
+                Log.Warning("Store", "Character file {0} has no character record; refusing to load it.", path);
+                return false;
+            }
+
             player.Position = new Position(
-                file.GetInt("position.x", 3222),
-                file.GetInt("position.y", 3218),
-                file.GetInt("position.plane", 0));
+                file.GetInt("position.x", _startX),
+                file.GetInt("position.y", _startY),
+                file.GetInt("position.plane", _startPlane));
 
             player.LastPosition = player.Position;
             player.Gender = file.GetInt("appearance.gender", 0);
@@ -246,9 +465,15 @@ namespace DartScape.Game.Data
             }
 
             player.RecalculateLevels();
-            player.Hitpoints = file.GetInt("skill.hitpoints.current", player.MaxHitpoints);
-            if (player.Hitpoints <= 0) player.Hitpoints = player.MaxHitpoints;
+
+            // Restore current hitpoints from the save instead of healing to maximum. The
+            // other current levels have no save entries and are reset to base; hitpoints is
+            // then put back through the property so CurrentLevel follows it.
+            int savedHitpoints = file.GetInt("skill.hitpoints.current", player.MaxHitpoints);
             player.RestoreStats();
+            if (savedHitpoints < 1) savedHitpoints = player.MaxHitpoints;
+            if (savedHitpoints > player.MaxHitpoints) savedHitpoints = player.MaxHitpoints;
+            player.Hitpoints = savedHitpoints;
 
             LoadContainer(player.Inventory, file, "inventory");
             LoadContainer(player.Equipment, file, "equipment");
@@ -256,6 +481,7 @@ namespace DartScape.Game.Data
 
             RebuildEquipmentVisuals(player);
             player.AppearanceDirty = true;
+            return true;
         }
 
         private static void LoadContainer(ItemContainer container, IniConfig file, string prefix)
@@ -279,17 +505,25 @@ namespace DartScape.Game.Data
         }
 
         /// <summary>Writes a player's state to disk atomically.</summary>
+        /// <remarks>
+        /// Persisted fields: character name/key/save time, position (x, y, plane),
+        /// appearance (gender, head icon, twelve body parts), movement (run flag and
+        /// energy), experience for every skill, current hitpoints, and the inventory,
+        /// equipment and bank containers. Everything else — poison, skull, combat targets,
+        /// pending actions, other boosted current levels — is session state and is not
+        /// persisted.
+        /// </remarks>
         public bool Save(Player player)
         {
-            if (player == null) return false;
+            if (player == null || string.IsNullOrEmpty(player.NameKey)) return false;
 
             lock (_sync)
             {
+                string path = CharacterPath(player.NameKey);
+                string temporary = path + ".tmp";
+
                 try
                 {
-                    string path = CharacterPath(player.NameKey);
-                    string temporary = path + ".tmp";
-
                     IniConfig file = IniConfig.Create(temporary);
                     file.Set("character.name", player.Name);
                     file.Set("character.key", player.NameKey);
@@ -316,14 +550,22 @@ namespace DartScape.Game.Data
                     SaveContainer(player.Equipment, file, "equipment");
                     SaveContainer(player.Bank, file, "bank");
 
-                    file.Save();
+                    // Check the write before touching the real file. Ignoring Save()'s false
+                    // return and then deleting the good character is how a failed save used
+                    // to wipe a character out.
+                    if (!file.Save())
+                    {
+                        DeleteTemporary(temporary);
+                        Log.Warning("Store", "Could not write temporary character file for {0}.", player.Name);
+                        return false;
+                    }
 
-                    if (File.Exists(path)) File.Delete(path);
-                    File.Move(temporary, path);
+                    SwapIntoPlace(temporary, path);
                     return true;
                 }
                 catch (Exception ex)
                 {
+                    DeleteTemporary(temporary);
                     Log.Exception("Store", ex, "Could not save " + player.Name);
                     return false;
                 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -13,7 +13,7 @@ namespace DartScape.Core.Diagnostics
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Everything is configured from code вЂ” there is deliberately no App.config or
+    /// Everything is configured from code — there is deliberately no App.config or
     /// app.exe.config requirement, because on a Windows XP box the config file is the
     /// first thing to get lost or hand-edited into an unparseable state.
     /// </para>

@@ -79,7 +79,8 @@ namespace DartScape.Core.Cache
         /// <summary>Objects placed in this region.</summary>
         public readonly List<LandscapeObject> Objects = new List<LandscapeObject>(256);
 
-        private Dictionary<int, List<LandscapeObject>> _byTile;
+        private volatile Dictionary<int, List<LandscapeObject>> _byTile;
+        private readonly object _byTileLock = new object();
 
         /// <summary>
         /// Objects anchored on one local tile, or <c>null</c>.
@@ -87,41 +88,58 @@ namespace DartScape.Core.Cache
         /// <remarks>
         /// The index is built on first use rather than while parsing: most callers only need
         /// the flat object list (collision does), and building a dictionary per region for a
-        /// few hundred objects costs more than it saves when nobody asks.
+        /// few hundred objects costs more than it saves when nobody asks. The build is locked
+        /// and the dictionary is published with a volatile write only after it is complete, so
+        /// concurrent renderer readers cannot observe a half-built map.
         /// </remarks>
         public List<LandscapeObject> ObjectsAtLocal(int localX, int localY)
         {
             if (localX < 0 || localY < 0 || localX >= Size || localY >= Size) return null;
 
-            if (_byTile == null)
+            Dictionary<int, List<LandscapeObject>> index = _byTile;
+
+            if (index == null)
             {
-                var index = new Dictionary<int, List<LandscapeObject>>(Objects.Count);
-
-                foreach (LandscapeObject placed in Objects)
+                lock (_byTileLock)
                 {
-                    int x = placed.X - BaseX;
-                    int y = placed.Y - BaseY;
-
-                    if (x < 0 || y < 0 || x >= Size || y >= Size) continue;
-
-                    int key = (placed.Plane << 12) | (x << 6) | y;
-
-                    List<LandscapeObject> bucket;
-                    if (!index.TryGetValue(key, out bucket))
+                    index = _byTile;
+                    if (index == null)
                     {
-                        bucket = new List<LandscapeObject>(1);
-                        index[key] = bucket;
+                        index = BuildTileIndex();
+                        _byTile = index;
                     }
-
-                    bucket.Add(placed);
                 }
-
-                _byTile = index;
             }
 
             List<LandscapeObject> result;
-            _byTile.TryGetValue((localX << 6) | localY, out result);
+            index.TryGetValue((localX << 6) | localY, out result);
             return result;
+        }
+
+        private Dictionary<int, List<LandscapeObject>> BuildTileIndex()
+        {
+            var index = new Dictionary<int, List<LandscapeObject>>(Objects.Count);
+
+            foreach (LandscapeObject placed in Objects)
+            {
+                int x = placed.X - BaseX;
+                int y = placed.Y - BaseY;
+
+                if (x < 0 || y < 0 || x >= Size || y >= Size) continue;
+
+                int key = (placed.Plane << 12) | (x << 6) | y;
+
+                List<LandscapeObject> bucket;
+                if (!index.TryGetValue(key, out bucket))
+                {
+                    bucket = new List<LandscapeObject>(1);
+                    index[key] = bucket;
+                }
+
+                bucket.Add(placed);
+            }
+
+            return index;
         }
 
         /// <summary>World x of the region's south-west corner.</summary>
@@ -393,6 +411,15 @@ namespace DartScape.Core.Cache
                     int localY = position & 0x3F;
                     int localX = (position >> 6) & 0x3F;
                     int plane = position >> 12;
+
+                    // The packing has four planes; a truncated or corrupt delta can produce a
+                    // plane outside 0..3. Reject the block rather than storing an object that
+                    // no plane will ever render or collide with.
+                    if (plane < 0 || plane >= Planes)
+                    {
+                        throw new InvalidOperationException(
+                            "Object plane " + plane + " is outside 0.." + (Planes - 1) + ".");
+                    }
 
                     int packed = buffer.GetUnsignedByte();
 

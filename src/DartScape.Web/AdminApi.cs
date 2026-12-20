@@ -144,7 +144,7 @@ namespace DartScape.Web
                     .Prop("y", player.Position.Y)
                     .Prop("plane", player.Position.Plane)
                     .Prop("sessionSec", now - TimeUtil.ToUnix(player.LoginTimeUtc))
-                    .Prop("address", "hidden")
+                    .Prop("address", player.RemoteAddress ?? string.Empty)
                     .Prop("privilege", player.Privilege)
                     .Prop("idleSec", (long)(DateTime.UtcNow - player.LastActivityUtc).TotalSeconds)
                     .EndObject();
@@ -313,14 +313,42 @@ namespace DartScape.Web
 
             Log.Info("Web", "Admin {0} broadcast: {1}", clientIp, text);
 
+            // Run it on the world thread and wait, exactly like the console broadcast.
+            // The old code queued the work and answered before the tick ran, so it always
+            // reported "delivered": 0 and the operator could not tell whether anyone got it.
             int delivered = 0;
-            world.Enqueue(() =>
-            {
-                delivered = world.BroadcastMessage(text);
-                world.AddEvent("broadcast", text);
-            });
+            bool ran;
 
-            response.Json("{\"ok\":true,\"delivered\":0}");
+            try
+            {
+                ran = world.RunOnTick(() =>
+                {
+                    delivered = world.BroadcastMessage(text);
+                    world.AddEvent("broadcast", text);
+                }, WorldCallTimeoutMs);
+            }
+            catch (Exception ex)
+            {
+                Log.Exception("Web", ex, "Broadcast failed");
+                response.Error(500, "internal-error", "The broadcast failed unexpectedly.");
+                return;
+            }
+
+            if (!ran)
+            {
+                // Honest about the edge: the action is still sitting in the queue and may
+                // be delivered on a later tick even though the operator got a timeout.
+                response.Error(503, "world-timeout",
+                    "The world did not process the broadcast in time; the message was queued and may still be delivered.");
+                return;
+            }
+
+            var json = new JsonBuilder(64);
+            json.BeginObject()
+                .Prop("ok", true)
+                .Prop("delivered", delivered)
+                .EndObject();
+            response.Json(json.ToString());
         }
 
         private static void Command(World world, HttpRequest request, HttpResponse response, string clientIp)
@@ -335,32 +363,49 @@ namespace DartScape.Web
 
             Log.Info("Web", "Admin {0} ran: {1}", clientIp, text);
 
+            // RunOnTick waits on its own event and disposes nothing the caller owns. The
+            // previous manual event was never disposed, and on timeout it answered with
+            // the wrong error code (rate-limited) while the command stayed in the queue.
             CommandDispatcher.Result result = null;
-            var completed = new System.Threading.ManualResetEvent(false);
+            bool ran;
 
-            world.Enqueue(() =>
+            try
             {
-                try
+                ran = world.RunOnTick(() =>
                 {
                     result = CommandDispatcher.Execute(world, null, text);
-                }
-                finally
-                {
-                    completed.Set();
-                }
-            });
-
-            // Wait for the tick to run it, but never block a request forever.
-            if (!completed.WaitOne(TimeSpan.FromSeconds(3)))
+                }, WorldCallTimeoutMs);
+            }
+            catch (Exception ex)
             {
-                response.Error(503, "rate-limited", "The world did not process the command in time.");
+                Log.Exception("Web", ex, "Admin command failed");
+                response.Error(500, "internal-error", "The command failed unexpectedly.");
                 return;
             }
 
+            if (!ran)
+            {
+                // The queued closure is not cancelled: the world queue has no removal and
+                // the command may still execute on a later tick. Saying so is better than
+                // pretending it did not happen.
+                response.Error(503, "world-timeout",
+                    "The world did not process the command in time; it was queued and may still run.");
+                return;
+            }
+
+            bool succeeded = result != null && result.Success;
+
             var json = new JsonBuilder(512);
             json.BeginObject()
-                .Prop("ok", result != null && result.Success)
-                .Name("output").BeginArray();
+                .Prop("ok", succeeded);
+
+            if (!succeeded)
+            {
+                json.Prop("error", "command-failed")
+                    .Prop("message", "The command was not recognised or could not run.");
+            }
+
+            json.Name("output").BeginArray();
 
             if (result != null)
             {
@@ -368,7 +413,10 @@ namespace DartScape.Web
             }
 
             json.EndArray().EndObject();
-            response.Json(json.ToString());
+            response.Json(json.ToString(), succeeded ? 200 : 422);
         }
+
+        /// <summary>How long a web request waits for the world tick to run queued work.</summary>
+        private const int WorldCallTimeoutMs = 3000;
     }
 }

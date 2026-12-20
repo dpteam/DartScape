@@ -9,8 +9,8 @@ namespace DartScape.Core.Crypto
     /// <para>
     /// The 317 protocol obfuscates the packet opcode stream with ISAAC seeded from a
     /// 32-bit-int array exchanged during login. Both ends must produce identical
-    /// keystreams, so this is a bit-exact reimplementation of Bob Jenkins' reference
-    /// algorithm — do not "improve" it.
+    /// keystreams, so this is a bit-exact port of the reference generator in
+    /// <c>refs\Rs317.Library.Client\isaac\ISAACRandomGenerator.cs</c> — do not "improve" it.
     /// </para>
     /// <para>
     /// It is not used here as a security primitive (it isn't one, by modern standards);
@@ -21,98 +21,94 @@ namespace DartScape.Core.Crypto
     {
         private const int Size = 256;
         private const int Mask = Size - 1;
-        private const int GoldenRatio = unchecked((int)0x9E3779B9);
+        private const int MixedMask = (Size - 1) << 2;
 
         private readonly int[] _results = new int[Size];
         private readonly int[] _memory = new int[Size];
-        private int _a;
-        private int _b;
-        private int _c;
+        private int _accumulator;
+        private int _lastResult;
+        private int _counter;
         private int _count;
 
-        /// <summary>Creates a generator seeded from <paramref name="seed"/> (32 ints).</summary>
+        /// <summary>Creates a generator seeded from <paramref name="seed"/>.</summary>
         public IsaacRandom(int[] seed)
         {
             if (seed == null) throw new ArgumentNullException("seed");
-
-            for (int i = 0; i < Size; i++) _results[i] = 0;
-
-            // Mix the seed into the state, repeating it until all slots are filled.
-            var mixed = new int[Size];
-            for (int i = 0; i < seed.Length && i < Size; i++) mixed[i] = seed[i];
-
-            int[] state = new int[Size * 2 + 4];
-            for (int i = 0; i < Size; i++)
+            if (seed.Length > Size)
             {
-                state[i] = GoldenRatio;
-            }
-            for (int i = 0; i < Size; i++)
-            {
-                state[i] += mixed[i & (seed.Length - 1)];
+                throw new ArgumentException("Seed may not contain more than 256 ints.", "seed");
             }
 
-            // Two passes of the mixing function, exactly as in the reference.
-            int aa = 0, bb = 0, cc = 0, dd = 0, ee = 0, ff = 0, gg = 0, hh = 0;
+            // The reference copies the seed into the start of results[] (rest stays zero) and
+            // then initialises with a..h = the golden ratio. The old code started a..h at zero
+            // and repeated GoldenRatio per word, which made the first mixing round a no-op.
+            for (int i = 0; i < seed.Length; i++) _results[i] = seed[i];
 
-            for (int i = 0; i < 4; i++)
+            Initialise();
+        }
+
+        /// <summary>Reference <c>initialise()</c>: two mixing passes over the seed and state.</summary>
+        private void Initialise()
+        {
+            unchecked
             {
-                aa ^= bb << 11; dd += aa; bb += cc;
-                bb ^= cc >> 2;  ee += bb; cc += dd;
-                cc ^= dd << 8;  ff += cc; dd += ee;
-                dd ^= ee >> 16; gg += dd; ee += ff;
-                ee ^= ff << 10; hh += ee; ff += gg;
-                ff ^= gg >> 4;  aa += ff; gg += hh;
-                gg ^= hh << 8;  bb += gg; hh += aa;
-                hh ^= aa >> 9;  cc += hh; aa += bb;
-            }
+                int a, b, c, d, e, f, g, h;
+                a = b = c = d = e = f = g = h = (int)0x9E3779B9;
 
-            for (int i = 0; i < Size; i += 8)
-            {
-                aa += state[i];     bb += state[i + 1];
-                cc += state[i + 2]; dd += state[i + 3];
-                ee += state[i + 4]; ff += state[i + 5];
-                gg += state[i + 6]; hh += state[i + 7];
+                for (int i = 0; i < 4; i++)
+                {
+                    Mix(ref a, ref b, ref c, ref d, ref e, ref f, ref g, ref h);
+                }
 
-                aa ^= bb << 11; dd += aa; bb += cc;
-                bb ^= cc >> 2;  ee += bb; cc += dd;
-                cc ^= dd << 8;  ff += cc; dd += ee;
-                dd ^= ee >> 16; gg += dd; ee += ff;
-                ee ^= ff << 10; hh += ee; ff += gg;
-                ff ^= gg >> 4;  aa += ff; gg += hh;
-                gg ^= hh << 8;  bb += gg; hh += aa;
-                hh ^= aa >> 9;  cc += hh; aa += bb;
+                for (int i = 0; i < Size; i += 8)
+                {
+                    a += _results[i];     b += _results[i + 1];
+                    c += _results[i + 2]; d += _results[i + 3];
+                    e += _results[i + 4]; f += _results[i + 5];
+                    g += _results[i + 6]; h += _results[i + 7];
 
-                _memory[i] = aa;     _memory[i + 1] = bb;
-                _memory[i + 2] = cc; _memory[i + 3] = dd;
-                _memory[i + 4] = ee; _memory[i + 5] = ff;
-                _memory[i + 6] = gg; _memory[i + 7] = hh;
-            }
+                    Mix(ref a, ref b, ref c, ref d, ref e, ref f, ref g, ref h);
 
-            for (int i = 0; i < Size; i += 8)
-            {
-                aa += _memory[i];     bb += _memory[i + 1];
-                cc += _memory[i + 2]; dd += _memory[i + 3];
-                ee += _memory[i + 4]; ff += _memory[i + 5];
-                gg += _memory[i + 6]; hh += _memory[i + 7];
+                    _memory[i] = a;     _memory[i + 1] = b;
+                    _memory[i + 2] = c; _memory[i + 3] = d;
+                    _memory[i + 4] = e; _memory[i + 5] = f;
+                    _memory[i + 6] = g; _memory[i + 7] = h;
+                }
 
-                aa ^= bb << 11; dd += aa; bb += cc;
-                bb ^= cc >> 2;  ee += bb; cc += dd;
-                cc ^= dd << 8;  ff += cc; dd += ee;
-                dd ^= ee >> 16; gg += dd; ee += ff;
-                ee ^= ff << 10; hh += ee; ff += gg;
-                ff ^= gg >> 4;  aa += ff; gg += hh;
-                gg ^= hh << 8;  bb += gg; hh += aa;
-                hh ^= aa >> 9;  cc += hh; aa += bb;
+                for (int i = 0; i < Size; i += 8)
+                {
+                    a += _memory[i];     b += _memory[i + 1];
+                    c += _memory[i + 2]; d += _memory[i + 3];
+                    e += _memory[i + 4]; f += _memory[i + 5];
+                    g += _memory[i + 6]; h += _memory[i + 7];
 
-                _memory[i] = aa;     _memory[i + 1] = bb;
-                _memory[i + 2] = cc; _memory[i + 3] = dd;
-                _memory[i + 4] = ee; _memory[i + 5] = ff;
-                _memory[i + 6] = gg; _memory[i + 7] = hh;
+                    Mix(ref a, ref b, ref c, ref d, ref e, ref f, ref g, ref h);
+
+                    _memory[i] = a;     _memory[i + 1] = b;
+                    _memory[i + 2] = c; _memory[i + 3] = d;
+                    _memory[i + 4] = e; _memory[i + 5] = f;
+                    _memory[i + 6] = g; _memory[i + 7] = h;
+                }
             }
 
             Isacc();
-
             _count = Size;
+        }
+
+        private static void Mix(ref int a, ref int b, ref int c, ref int d,
+            ref int e, ref int f, ref int g, ref int h)
+        {
+            unchecked
+            {
+                a ^= b << 11; d += a; b += c;
+                b ^= (int)((uint)c >> 2); e += b; c += d;
+                c ^= d << 8; f += c; d += e;
+                d ^= (int)((uint)e >> 16); g += d; e += f;
+                e ^= f << 10; h += e; f += g;
+                f ^= (int)((uint)g >> 4); a += f; g += h;
+                g ^= h << 8; b += g; h += a;
+                h ^= (int)((uint)a >> 9); c += h; a += b;
+            }
         }
 
         /// <summary>Returns the next 32-bit value from the keystream.</summary>
@@ -127,21 +123,20 @@ namespace DartScape.Core.Crypto
         }
 
         /// <summary>
-        /// The 317 protocol consumes exactly one value per opcode, but the client reads
-        /// it as an unsigned byte pair. This helper keeps that intent obvious at call
-        /// sites: <c>var key = (isaac.NextInt() + opcode) &amp; 0xFF;</c>.
+        /// The low byte of the next keystream value, which is what the protocol XORs with
+        /// the packet opcode: <c>var opcode = (wireByte ^ isaac.NextInt()) &amp; 0xFF;</c>.
         /// </summary>
         public int NextIntLowByte()
         {
             return NextInt() & 0xFF;
         }
 
+        /// <summary>Reference <c>isaac()</c>: the unrolled two-half state mix.</summary>
         private void Isacc()
         {
             unchecked
             {
-                _c++;
-                _b += _c;
+                _lastResult += ++_counter;
 
                 for (int i = 0; i < Size; i++)
                 {
@@ -149,17 +144,17 @@ namespace DartScape.Core.Crypto
 
                     switch (i & 3)
                     {
-                        case 0: _a ^= _a << 13; break;
-                        case 1: _a ^= (int)((uint)_a >> 6); break;
-                        case 2: _a ^= _a << 2; break;
-                        case 3: _a ^= (int)((uint)_a >> 16); break;
+                        case 0: _accumulator ^= _accumulator << 13; break;
+                        case 1: _accumulator ^= (int)((uint)_accumulator >> 6); break;
+                        case 2: _accumulator ^= _accumulator << 2; break;
+                        case 3: _accumulator ^= (int)((uint)_accumulator >> 16); break;
                     }
 
-                    _a += _memory[(i + 128) & Mask];
-                    int y = _memory[(x >> 2) & Mask] + _a + _b;
+                    _accumulator += _memory[(i + Size / 2) & Mask];
+                    int y = _memory[(x & MixedMask) >> 2] + _accumulator + _lastResult;
                     _memory[i] = y;
-                    _b = _memory[(y >> 10) & Mask] + x;
-                    _results[i] = _b;
+                    _lastResult = _memory[((y >> 8) & MixedMask) >> 2] + x;
+                    _results[i] = _lastResult;
                 }
             }
         }

@@ -62,6 +62,13 @@ namespace DartScape.Relay
 
         private const int BufferSize = 8192;
         private const int MaxTunnelsDefault = 64;
+
+        /// <summary>
+        /// Cap on concurrently served sockets (handshakes plus established tunnels).
+        /// Without it an unauthenticated flood of connect attempts costs a thread each.
+        /// </summary>
+        private const int MaxConnections = 256;
+
         private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(120);
         private static readonly TimeSpan TunnelLifetime = TimeSpan.FromHours(6);
@@ -75,6 +82,14 @@ namespace DartScape.Relay
             public IPEndPoint HostRemote;
             public DateTime CreatedUtc;
             public int GuestCount;
+
+            /// <summary>
+            /// True only after the host has been sent its own ready byte. A guest that
+            /// arrives before that would otherwise write a second ready byte while the
+            /// host thread is still writing the first, putting a stray byte in front of
+            /// the piped stream (or duplicating the handshake).
+            /// </summary>
+            public bool HostReady;
         }
 
         private sealed class Tunnel
@@ -104,6 +119,7 @@ namespace DartScape.Relay
         private Thread _acceptThread;
         private Thread _maintenanceThread;
         private volatile bool _running;
+        private int _activeConnections;
 
         public RelayServer(int port, int maxTunnels, int rateLimitBytesPerSecond)
         {
@@ -133,10 +149,19 @@ namespace DartScape.Relay
             get { return _running; }
         }
 
+        /// <summary>Connections currently in handshake or being piped.</summary>
+        public int ActiveConnections
+        {
+            get { return _activeConnections; }
+        }
+
         public void Start()
         {
             _listener = new TcpListener(IPAddress.Any, _port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+
+            // ExclusiveAddressUse, not ReuseAddress: on Windows ReuseAddress lets another
+            // process bind the same port while this listener is live.
+            _listener.Server.ExclusiveAddressUse = true;
             _listener.Start(64);
 
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -194,18 +219,21 @@ namespace DartScape.Relay
         {
             if (string.IsNullOrEmpty(sessionId)) return;
 
+            TcpClient waiting = null;
+
             lock (_sync)
             {
                 Session session;
                 if (!_sessions.TryGetValue(sessionId, out session)) return;
 
-                if (session.WaitingHost != null)
-                {
-                    try { session.WaitingHost.Close(); } catch (Exception) { }
-                }
-
+                waiting = session.WaitingHost;
+                session.WaitingHost = null;
+                session.HostStream = null;
+                session.HostReady = false;
                 _sessions.Remove(sessionId);
             }
+
+            Close(waiting);
 
             Log.Info("Relay", "Session {0} removed.", sessionId);
         }
@@ -233,6 +261,13 @@ namespace DartScape.Relay
                     return;
                 }
 
+                if (Interlocked.Increment(ref _activeConnections) > MaxConnections)
+                {
+                    Interlocked.Decrement(ref _activeConnections);
+                    Close(client);
+                    continue;
+                }
+
                 ThreadPool.QueueUserWorkItem(state => HandleConnection((TcpClient)state), client);
             }
         }
@@ -243,6 +278,7 @@ namespace DartScape.Relay
             {
                 client.NoDelay = true;
                 client.ReceiveTimeout = (int)HandshakeTimeout.TotalMilliseconds;
+                client.SendTimeout = (int)HandshakeTimeout.TotalMilliseconds;
 
                 NetworkStream stream = client.GetStream();
 
@@ -298,6 +334,12 @@ namespace DartScape.Relay
                 Log.Debug("Relay", "Handshake failed: {0}", ex.Message);
                 Close(client);
             }
+            finally
+            {
+                // Only the handshake and the attach calls count as "connection" here; an
+                // established tunnel's sockets are owned by the tunnel and closed with it.
+                Interlocked.Decrement(ref _activeConnections);
+            }
         }
 
         private void AttachHost(TcpClient client, NetworkStream stream, byte[] header)
@@ -308,43 +350,90 @@ namespace DartScape.Relay
             Buffer.BlockCopy(header, 20, token, 0, 16);
 
             string key = ToHex(id);
-            Session session;
+            Session session = null;
+            TcpClient replaced = null;
+            byte outcome;
+            string log;
 
+            // Everything that touches shared state is decided under the lock, but no
+            // socket write happens inside it: a peer that stops reading would otherwise
+            // block every other connection in the relay.
             lock (_sync)
             {
                 if (!_sessions.TryGetValue(key, out session) || !BytesEqual(session.Token, token))
                 {
-                    stream.WriteByte(StatusBadToken);
-                    Close(client);
-                    Log.Warning("Relay", "Host attach rejected for {0}: bad token.", key);
-                    return;
+                    outcome = StatusBadToken;
+                    log = "Host attach rejected for " + key + ": bad token.";
                 }
-
-                if (session.WaitingHost != null)
+                else if (session.WaitingHost != null && !IsDisconnected(session.WaitingHost))
+                {
+                    outcome = StatusBusy;
+                    log = "Host attach rejected for " + key + ": already attached.";
+                }
+                else
                 {
                     // A host reconnecting before maintenance noticed the old socket died
                     // should simply take the slot; answering "busy" would make the player
                     // wait for nothing.
-                    if (!IsDisconnected(session.WaitingHost))
-                    {
-                        stream.WriteByte(StatusBusy);
-                        Close(client);
-                        Log.Info("Relay", "Host attach rejected for {0}: already attached.", key);
-                        return;
-                    }
-
-                    Close(session.WaitingHost);
+                    replaced = session.WaitingHost;
+                    session.WaitingHost = client;
+                    session.HostStream = stream;
+                    session.HostRemote = client.Client.RemoteEndPoint as IPEndPoint;
+                    session.HostReady = false;
+                    outcome = StatusReady;
+                    log = null;
                 }
+            }
 
-                session.WaitingHost = client;
-                session.HostStream = stream;
-                session.HostRemote = client.Client.RemoteEndPoint as IPEndPoint;
+            if (outcome != StatusReady)
+            {
+                try
+                {
+                    stream.WriteByte(outcome);
+                    stream.Flush();
+                }
+                catch (Exception) { }
+
+                Close(client);
+                Log.Info("Relay", log);
+                return;
             }
 
             // The reply has to go out before the pipe opens, or the first game bytes would
             // arrive in front of it and the client would parse them as a status byte.
-            stream.WriteByte(StatusReady);
-            stream.Flush();
+            try
+            {
+                stream.WriteByte(StatusReady);
+                stream.Flush();
+            }
+            catch (Exception)
+            {
+                // The host died between attaching and the reply. Clear the slot so a
+                // guest cannot attach to a socket that is already gone.
+                lock (_sync)
+                {
+                    if (session != null && ReferenceEquals(session.WaitingHost, client))
+                    {
+                        session.WaitingHost = null;
+                        session.HostStream = null;
+                        session.HostReady = false;
+                    }
+                }
+
+                Close(client);
+                return;
+            }
+
+            lock (_sync)
+            {
+                if (session != null && ReferenceEquals(session.WaitingHost, client))
+                {
+                    session.HostReady = true;
+                }
+            }
+
+            Close(replaced);
+            SetIdleTimeout(client);
 
             Log.Info("Relay", "Host attached to session {0} from {1}.", key, session.HostRemote);
         }
@@ -355,44 +444,69 @@ namespace DartScape.Relay
             Buffer.BlockCopy(header, 4, id, 0, 16);
             string key = ToHex(id);
 
-            TcpClient host;
-            NetworkStream hostStream;
-            string tunnelId;
+            TcpClient host = null;
+            NetworkStream hostStream = null;
+            string tunnelId = null;
+            TcpClient deadHost = null;
+            byte outcome;
+            string log;
 
             lock (_sync)
             {
                 Session session;
-                if (!_sessions.TryGetValue(key, out session) || session.WaitingHost == null)
+                if (!_sessions.TryGetValue(key, out session) || session.WaitingHost == null || !session.HostReady)
                 {
-                    stream.WriteByte(StatusNoSession);
-                    Close(client);
-                    Log.Info("Relay", "Guest rejected: no waiting host for {0}.", key);
-                    return;
+                    outcome = StatusNoSession;
+                    log = "Guest rejected: no waiting host for " + key + ".";
                 }
-
-                if (_tunnels.Count >= _maxTunnels)
+                else if (IsDisconnected(session.WaitingHost))
                 {
-                    stream.WriteByte(StatusBusy);
-                    Close(client);
-                    Log.Warning("Relay", "Guest rejected: tunnel limit reached.");
-                    return;
+                    // The host vanished while waiting. Drop its socket here instead of
+                    // handing a dead stream to the guest (and leaking the socket until the
+                    // next maintenance pass noticed).
+                    deadHost = session.WaitingHost;
+                    session.WaitingHost = null;
+                    session.HostStream = null;
+                    session.HostReady = false;
+                    outcome = StatusNoSession;
+                    log = "Guest rejected: host for " + key + " is gone.";
                 }
+                else if (_tunnels.Count >= _maxTunnels)
+                {
+                    outcome = StatusBusy;
+                    log = "Guest rejected: tunnel limit reached.";
+                }
+                else
+                {
+                    host = session.WaitingHost;
+                    hostStream = session.HostStream;
 
-                host = session.WaitingHost;
-                hostStream = session.HostStream;
+                    session.WaitingHost = null;
+                    session.HostStream = null;
+                    session.HostReady = false;
+                    session.GuestCount++;
 
-                session.WaitingHost = null;
-                session.HostStream = null;
-                session.GuestCount++;
-
-                tunnelId = key + "-" + session.GuestCount.ToString();
+                    tunnelId = key + "-" + session.GuestCount.ToString();
+                    outcome = StatusReady;
+                    log = null;
+                }
             }
 
-            stream.WriteByte(StatusReady);
-            stream.Flush();
+            Close(deadHost);
 
-            hostStream.WriteByte(StatusReady);
-            hostStream.Flush();
+            if (outcome != StatusReady)
+            {
+                try
+                {
+                    stream.WriteByte(outcome);
+                    stream.Flush();
+                }
+                catch (Exception) { }
+
+                Close(client);
+                Log.Info("Relay", log);
+                return;
+            }
 
             var tunnel = new Tunnel
             {
@@ -403,6 +517,27 @@ namespace DartScape.Relay
                 StartedUtc = DateTime.UtcNow,
                 Id = tunnelId
             };
+
+            // Both peers must receive their status byte before any piped traffic; a write
+            // failure on either side tears the half-open tunnel down instead of listing it.
+            try
+            {
+                SetIdleTimeout(client);
+                SetIdleTimeout(host);
+
+                stream.WriteByte(StatusReady);
+                stream.Flush();
+
+                hostStream.WriteByte(StatusReady);
+                hostStream.Flush();
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Relay", "Tunnel {0} could not start: {1}", tunnelId, ex.Message);
+                Close(client);
+                Close(host);
+                return;
+            }
 
             lock (_sync)
             {
@@ -421,6 +556,20 @@ namespace DartScape.Relay
             guestToHost.Start();
         }
 
+        /// <summary>
+        /// Gives an attached socket the idle read timeout instead of the handshake's 10 s.
+        /// </summary>
+        /// <remarks>
+        /// Without this the handshake timeout stayed on the socket and every tunnel was
+        /// torn down after ten seconds of silence, while the 120 s IdleTimeout constant was
+        /// never read at all.
+        /// </remarks>
+        private static void SetIdleTimeout(TcpClient client)
+        {
+            try { client.ReceiveTimeout = (int)IdleTimeout.TotalMilliseconds; } catch (Exception) { }
+            try { client.SendTimeout = (int)IdleTimeout.TotalMilliseconds; } catch (Exception) { }
+        }
+
         private void Pump(Tunnel tunnel, NetworkStream from, NetworkStream to, TcpClient fromClient, TcpClient toClient)
         {
             var buffer = new byte[BufferSize];
@@ -429,9 +578,35 @@ namespace DartScape.Relay
 
             try
             {
-                while (_running && (DateTime.UtcNow - tunnel.StartedUtc) < TunnelLifetime)
+                while (_running)
                 {
-                    int read = from.Read(buffer, 0, buffer.Length);
+                    // Checked on every read, not only between reads: a tunnel that is busy
+                    // never returns to the top of a blocking read, so checking only there
+                    // let it live forever. The read timeout is capped at the remaining
+                    // lifetime so an idle tunnel wakes up in time to notice the deadline.
+                    double remainingMs = (TunnelLifetime - (DateTime.UtcNow - tunnel.StartedUtc)).TotalMilliseconds;
+                    if (remainingMs <= 0) break;
+
+                    int waitMs = (int)Math.Min(remainingMs, IdleTimeout.TotalMilliseconds);
+                    if (waitMs < 250) waitMs = 250;
+
+                    try { from.ReadTimeout = waitMs; } catch (Exception) { }
+
+                    int read;
+                    try
+                    {
+                        read = from.Read(buffer, 0, buffer.Length);
+                    }
+                    catch (IOException)
+                    {
+                        // A read timeout is indistinguishable from a reset by exception
+                        // type alone; ask the socket. Still connected means this was just
+                        // idle silence, so loop and re-check the lifetime.
+                        if (IsDisconnected(fromClient)) break;
+                        if ((DateTime.UtcNow - tunnel.StartedUtc) >= TunnelLifetime) break;
+                        continue;
+                    }
+
                     if (read <= 0) break;
 
                     to.Write(buffer, 0, read);
@@ -521,6 +696,7 @@ namespace DartScape.Relay
         private void ExpireStaleSessions()
         {
             var expired = new List<string>();
+            var deadHosts = new List<TcpClient>();
 
             foreach (KeyValuePair<string, Session> pair in _sessions)
             {
@@ -528,9 +704,10 @@ namespace DartScape.Relay
 
                 if (session.WaitingHost != null && IsDisconnected(session.WaitingHost))
                 {
-                    Close(session.WaitingHost);
+                    deadHosts.Add(session.WaitingHost);
                     session.WaitingHost = null;
                     session.HostStream = null;
+                    session.HostReady = false;
                 }
 
                 // Sessions with nobody attached age out so the table cannot grow forever.
@@ -539,6 +716,10 @@ namespace DartScape.Relay
                     expired.Add(pair.Key);
                 }
             }
+
+            // Closed outside the lock so maintenance never blocks the accept path on a
+            // socket operation.
+            foreach (TcpClient dead in deadHosts) Close(dead);
 
             foreach (string key in expired)
             {
@@ -570,6 +751,7 @@ namespace DartScape.Relay
 
         private static void Close(TcpClient client)
         {
+            if (client == null) return;
             try { client.Close(); } catch (Exception) { }
         }
 

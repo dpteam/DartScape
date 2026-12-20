@@ -5,8 +5,7 @@
 # Build output
 [Bb]in/
 [Oo]bj/
-[Ll]og/
-[Ll]ogs/
+/logs/
 artifacts/
 build/out/
 *.exe.bak
@@ -43,6 +42,8 @@ build/out/
 /data/accounts/
 /data/characters/
 /data/news.json
+/data/bans.json
+/data/whitelist.txt
 /data/*.tmp
 /data/*.bak
 
@@ -86,10 +87,7 @@ _ReSharper*/
 # src/DartScape.Core/Runtime/, which silently kept the supervision code out of the
 # repository. CI caught it; nothing local would have.
 /runtime/
-/data/accounts/
-/data/characters/
 data/world/
-logs/
 *.log
 !docs/**/*.log
 
@@ -108,8 +106,7 @@ Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
 
-# Local cache copies that are downloaded by tools/fetch-cache.ps1
-# (the canonical 317 cache lives in assets/cache317 and IS committed)
+# Local cache copies (the canonical 317 cache lives in assets/cache317 and IS committed)
 assets/cache-download/
 
 # ---------------------------------------------------------------------------

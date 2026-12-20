@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using DartScape.Core.Cache;
 using DartScape.Game;
+using DartScape.Game.Definitions;
 
 namespace DartScape.Tests
 {
@@ -24,6 +27,9 @@ namespace DartScape.Tests
             FloorTests();
             ObjectTests();
             MapIndexTests();
+            StoreTests();
+            ArchiveTests();
+            DefinitionTests();
         }
 
         private static void BufferTests()
@@ -83,6 +89,37 @@ namespace DartScape.Tests
 
                 Harness.Throws(() => buffer.GetUnsignedByte(),
                     "a short read is an error, not a silent zero");
+            });
+
+            Harness.Test("smart reads on a truncated buffer throw the buffer's own exception", () =>
+            {
+                bool smartThrew = false;
+                try
+                {
+                    new CacheBuffer(new byte[0]).GetSmart();
+                }
+                catch (InvalidOperationException)
+                {
+                    smartThrew = true;
+                }
+                catch (Exception)
+                {
+                }
+                Harness.True(smartThrew, "GetSmart checks bounds before peeking");
+
+                bool smartBThrew = false;
+                try
+                {
+                    new CacheBuffer(new byte[0]).GetSmartB();
+                }
+                catch (InvalidOperationException)
+                {
+                    smartBThrew = true;
+                }
+                catch (Exception)
+                {
+                }
+                Harness.True(smartBThrew, "GetSmartB checks bounds before peeking");
             });
         }
 
@@ -243,6 +280,381 @@ namespace DartScape.Tests
                 MapIndexEntry entry;
                 Harness.False(index.TryGet(51, 51, out entry), "region 51,51 is not in the table");
             });
+
+            Harness.Test("negative region coordinates do not alias a real row", () =>
+            {
+                // Region (0, 255) is a real row; signed RegionOf(-64) is -1 and used to map to
+                // the same packed key (regionY & 0xFF) as 255.
+                MapIndex index = MapIndex.Parse(new byte[] { 0x00, 0xFF, 0, 1, 0, 2, 0 });
+
+                MapIndexEntry entry;
+                Harness.True(index.TryGet(0, 255, out entry), "region 0,255 is present");
+                Harness.False(index.TryGet(0, -1, out entry), "region 0,-1 is not region 0,255");
+                Harness.False(index.TryGet(-1, 255, out entry), "region -1,255 is not region 0,255");
+            });
+        }
+
+        private static void StoreTests()
+        {
+            Harness.Test("a file whose first sector is sector 0 is readable", () =>
+            {
+                byte[] payload = Encoding.ASCII.GetBytes("hello");
+                string dir = CreateSyntheticCache(payload);
+
+                try
+                {
+                    FileStore store = FileStore.Open(dir);
+                    Harness.NotNull(store, "store");
+
+                    try
+                    {
+                        byte[] data = store.Read(0, 0);
+                        Harness.NotNull(data, "sector-0 file");
+                        Harness.Equal(payload, data, "sector-0 payload");
+                    }
+                    finally
+                    {
+                        store.Dispose();
+                    }
+                }
+                finally
+                {
+                    DeleteDirectory(dir);
+                }
+            });
+
+            Harness.Test("a first sector at or past the end of the data file is rejected", () =>
+            {
+                byte[] payload = Encoding.ASCII.GetBytes("hello");
+                string dir = CreateSyntheticCache(payload);
+
+                try
+                {
+                    // Replace idx0 with an entry pointing at sector 1 in a one-sector data file.
+                    byte[] badIndex = BuildIndexEntry(payload.Length, 1);
+                    File.WriteAllBytes(Path.Combine(dir, "main_file_cache.idx0"), badIndex);
+
+                    FileStore store = FileStore.Open(dir);
+                    Harness.NotNull(store, "store");
+
+                    try
+                    {
+                        Harness.Null(store.Read(0, 0), "out-of-range sector");
+                    }
+                    finally
+                    {
+                        store.Dispose();
+                    }
+                }
+                finally
+                {
+                    DeleteDirectory(dir);
+                }
+            });
+        }
+
+        private static void ArchiveTests()
+        {
+            Harness.Test("a legacy archive parses when its header is not a modern length pair", () =>
+            {
+                // First bytes are the 2-byte count plus the first hash byte, which does not look
+                // like equal 3-byte modern lengths. The fallback to ParseLegacy must be reachable.
+                byte[] payload = BuildLegacyArchive(
+                    new[] { "hello.txt" },
+                    new[] { Encoding.ASCII.GetBytes("body") });
+
+                Archive archive = Archive.Parse(payload);
+
+                Harness.NotNull(archive, "legacy archive parsed");
+                Harness.Equal(1, archive.Count, "one file");
+                Harness.True(archive.HasNames, "legacy archive has names");
+                Harness.Equal("hello.txt", archive.GetName(0), "name");
+                Harness.Equal(Encoding.ASCII.GetBytes("body"), archive.GetFile(0), "file body");
+            });
+
+            Harness.Test("a malformed flo.dat does not escape GameCache.Open", () =>
+            {
+                // Count = 1, then opcode 1 with its three colour bytes missing.
+                byte[] malformedFloors = { 0x00, 0x01, 0x01 };
+                byte[] archive = BuildLegacyArchive(new[] { "flo.dat" }, new[] { malformedFloors });
+                string dir = CreateSyntheticCache(archive);
+
+                try
+                {
+                    GameCache cache = GameCache.Open(dir);
+                    Harness.NotNull(cache, "cache opened despite malformed flo.dat");
+
+                    try
+                    {
+                        Harness.Equal(0, cache.Floors.Count, "floors left empty");
+                    }
+                    finally
+                    {
+                        cache.Dispose();
+                    }
+                }
+                finally
+                {
+                    DeleteDirectory(dir);
+                }
+            });
+
+            Harness.Test("later store-0 archives do not overwrite loaded config tables", () =>
+            {
+                byte[] firstFloors = { 0x00, 0x01, 0x01, 0x11, 0x22, 0x33, 0x00 };
+                byte[] secondFloors = { 0x00, 0x01, 0x01, 0x44, 0x55, 0x66, 0x00 };
+                byte[] first = BuildLegacyArchive(new[] { "flo.dat" }, new[] { firstFloors });
+                byte[] second = BuildLegacyArchive(new[] { "flo.dat" }, new[] { secondFloors });
+                string dir = CreateSyntheticCache(first, second);
+
+                try
+                {
+                    GameCache cache = GameCache.Open(dir);
+                    Harness.NotNull(cache, "cache");
+
+                    try
+                    {
+                        Harness.Equal(1, cache.Floors.Count, "one floor");
+                        Harness.Equal(0x112233, cache.Floors.Get(0).Colour, "first archive won");
+                    }
+                    finally
+                    {
+                        cache.Dispose();
+                    }
+                }
+                finally
+                {
+                    DeleteDirectory(dir);
+                }
+            });
+        }
+
+        private static void DefinitionTests()
+        {
+            Harness.Test("one corrupt item offset does not lose the item table", () =>
+            {
+                byte[] name = Encoding.ASCII.GetBytes("Test item\n");
+                var dat = new List<byte> { 0, 0 };           // two-byte .dat header
+                dat.Add(2);
+                dat.AddRange(name);
+                dat.Add(0);
+                // A definition that starts inside the file and then runs off the end.
+                dat.Add(2);
+                dat.Add((byte)'X');
+
+                // Three entries: valid 12-byte definition, a truncated one, and an offset far
+                // past the end of the file.
+                var idx = new List<byte> { 0x00, 0x03 };
+                idx.AddRange(new byte[] { 0x00, 12 });
+                idx.AddRange(new byte[] { 0x00, 2 });
+                idx.AddRange(new byte[] { 0xFF, 0xFF });
+
+                byte[] archive = BuildLegacyArchive(
+                    new[] { "obj.dat", "obj.idx" },
+                    new[] { dat.ToArray(), idx.ToArray() });
+                string dir = CreateSyntheticCache(archive);
+
+                ItemDefinition[] oldItems = DefinitionLoader.Items;
+                NpcDefinition[] oldNpcs = DefinitionLoader.Npcs;
+
+                try
+                {
+                    FileStore store = FileStore.Open(dir);
+                    Harness.NotNull(store, "store");
+
+                    try
+                    {
+                        bool ok = DefinitionLoader.Load(store);
+                        Harness.True(ok, "load completed");
+
+                        Harness.Equal(3, DefinitionLoader.Items.Length, "all three slots allocated");
+                        Harness.NotNull(DefinitionLoader.Items[0], "first item survived");
+                        Harness.Equal("Test item", DefinitionLoader.Items[0].Name, "first item name");
+                        Harness.Null(DefinitionLoader.Items[1], "corrupt second offset skipped");
+                        Harness.Null(DefinitionLoader.Items[2], "out-of-range third offset skipped");
+                    }
+                    finally
+                    {
+                        store.Dispose();
+                    }
+                }
+                finally
+                {
+                    DefinitionLoader.Items = oldItems;
+                    DefinitionLoader.Npcs = oldNpcs;
+                    DeleteDirectory(dir);
+                }
+            });
+
+            Harness.Test("NPC hitpoints are derived from combat level", () =>
+            {
+                byte[] chickenDat = BuildNpc("Chicken", 1);
+                byte[] guardDat = BuildNpc("Guard", 21);
+
+                var dat = new List<byte> { 0, 0 };           // two-byte .dat header
+                dat.AddRange(chickenDat);
+                dat.AddRange(guardDat);
+
+                var idx = new List<byte> { 0x00, 0x02 };
+                idx.AddRange(new byte[] { 0x00, (byte)chickenDat.Length });
+                idx.AddRange(new byte[] { 0x00, (byte)guardDat.Length });
+
+                byte[] archive = BuildLegacyArchive(
+                    new[] { "npc.dat", "npc.idx" },
+                    new[] { dat.ToArray(), idx.ToArray() });
+                string dir = CreateSyntheticCache(archive);
+
+                ItemDefinition[] oldItems = DefinitionLoader.Items;
+                NpcDefinition[] oldNpcs = DefinitionLoader.Npcs;
+
+                try
+                {
+                    FileStore store = FileStore.Open(dir);
+                    Harness.NotNull(store, "store");
+
+                    try
+                    {
+                        DefinitionLoader.Load(store);
+
+                        NpcDefinition chicken = DefinitionLoader.Npcs[0];
+                        NpcDefinition guard = DefinitionLoader.Npcs[1];
+
+                        Harness.NotNull(chicken, "chicken");
+                        Harness.NotNull(guard, "guard");
+                        Harness.Equal(1, chicken.CombatLevel, "chicken combat level");
+                        Harness.Equal(21, guard.CombatLevel, "guard combat level");
+                        Harness.True(chicken.Hitpoints != guard.Hitpoints,
+                            "chicken " + chicken.Hitpoints + " vs guard " + guard.Hitpoints);
+                        Harness.Equal(3, chicken.Hitpoints, "chicken hitpoints");
+                        Harness.Equal(22, guard.Hitpoints, "guard hitpoints");
+                    }
+                    finally
+                    {
+                        store.Dispose();
+                    }
+                }
+                finally
+                {
+                    DefinitionLoader.Items = oldItems;
+                    DefinitionLoader.Npcs = oldNpcs;
+                    DeleteDirectory(dir);
+                }
+            });
+        }
+
+        private static byte[] BuildNpc(string name, int combatLevel)
+        {
+            var data = new List<byte>();
+            data.Add(95);
+            data.Add((byte)(combatLevel >> 8));
+            data.Add((byte)combatLevel);
+            data.Add(2);
+            foreach (char c in name) data.Add((byte)c);
+            data.Add(10);
+            data.Add(0);
+            return data.ToArray();
+        }
+
+        private static byte[] BuildLegacyArchive(string[] names, byte[][] files)
+        {
+            var data = new List<byte>();
+            int count = names.Length;
+            data.Add((byte)(count >> 8));
+            data.Add((byte)count);
+
+            int offset = 0;
+            for (int i = 0; i < count; i++)
+            {
+                AddIntBE(data, Archive.NameHash(names[i]));
+                AddIntBE(data, files[i].Length);
+                AddIntBE(data, offset);
+                offset += files[i].Length;
+            }
+
+            for (int i = 0; i < count; i++) data.AddRange(files[i]);
+
+            for (int i = 0; i < count; i++)
+            {
+                foreach (char c in names[i]) data.Add((byte)c);
+                data.Add(0);
+            }
+
+            return data.ToArray();
+        }
+
+        private static void AddIntBE(List<byte> data, int value)
+        {
+            data.Add((byte)(value >> 24));
+            data.Add((byte)(value >> 16));
+            data.Add((byte)(value >> 8));
+            data.Add((byte)value);
+        }
+
+        private static byte[] BuildIndexEntry(int length, int firstSector)
+        {
+            return new byte[]
+            {
+                (byte)(length >> 16), (byte)(length >> 8), (byte)length,
+                (byte)(firstSector >> 16), (byte)(firstSector >> 8), (byte)firstSector
+            };
+        }
+
+        private static string CreateSyntheticCache(params byte[][] files)
+        {
+            string dir = Path.Combine(Path.GetTempPath(),
+                "dartscape-cache-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+
+            int totalSectors = 0;
+            foreach (byte[] file in files) totalSectors += (file.Length + 511) / 512;
+
+            var dat = new byte[totalSectors * FileStore.SectorSize];
+            var idx = new List<byte>();
+            int sector = 0;
+
+            for (int fileId = 0; fileId < files.Length; fileId++)
+            {
+                byte[] payload = files[fileId];
+                int fileSectors = (payload.Length + 511) / 512;
+
+                for (int part = 0; part < fileSectors; part++)
+                {
+                    int currentSector = sector + part;
+                    int offset = currentSector * FileStore.SectorSize;
+
+                    dat[offset] = (byte)(fileId >> 8);
+                    dat[offset + 1] = (byte)fileId;
+                    dat[offset + 2] = (byte)(part >> 8);
+                    dat[offset + 3] = (byte)part;
+
+                    int next = part + 1 < fileSectors ? currentSector + 1 : 0;
+                    dat[offset + 4] = (byte)(next >> 16);
+                    dat[offset + 5] = (byte)(next >> 8);
+                    dat[offset + 6] = (byte)next;
+                    dat[offset + 7] = 0;
+
+                    int take = Math.Min(FileStore.PayloadSize, payload.Length - part * FileStore.PayloadSize);
+                    Buffer.BlockCopy(payload, part * FileStore.PayloadSize, dat, offset + 8, take);
+                }
+
+                idx.AddRange(BuildIndexEntry(payload.Length, sector));
+                sector += fileSectors;
+            }
+
+            File.WriteAllBytes(Path.Combine(dir, "main_file_cache.dat"), dat);
+            File.WriteAllBytes(Path.Combine(dir, "main_file_cache.idx0"), idx.ToArray());
+            return dir;
+        }
+
+        private static void DeleteDirectory(string dir)
+        {
+            try
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
+            catch (Exception)
+            {
+            }
         }
     }
 }

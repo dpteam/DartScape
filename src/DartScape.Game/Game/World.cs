@@ -24,10 +24,14 @@ namespace DartScape.Game
     /// </summary>
     /// <remarks>
     /// <para>
-    /// There is exactly one thread. The network layer accepts connections and parses
+    /// There is exactly one writer. The network layer accepts connections and parses
     /// packets on its own threads, but every mutation of world state happens inside
-    /// <see cref="Tick"/>, from queued input. That removes an entire class of race
-    /// conditions and makes the whole simulation reproducible from a packet log.
+    /// <see cref="Tick"/>, from queued input. That includes login (adding the player,
+    /// clearing the view, setting RegionLoaded) and logout (removing the player before
+    /// its state is saved off the tick thread); <see cref="RunOnTick"/> lets a caller
+    /// wait for such work without the tick ever waiting on the caller. That removes an
+    /// entire class of race conditions and makes the whole simulation reproducible from
+    /// a packet log.
     /// </para>
     /// <para>
     /// The tick is 600 ms by default, matching the original game. Movement, combat,
@@ -50,6 +54,20 @@ namespace DartScape.Game
         private readonly Dictionary<int, List<WorldItem>> _groundItems = new Dictionary<int, List<WorldItem>>();
         private readonly object _groundLock = new object();
 
+        /// <summary>Per-player local collision windows and pathfinders, indexed by player slot.</summary>
+        /// <remarks>
+        /// A single shared 104x104 window was rebuilt around whichever player moved last, so
+        /// two players more than ~32 tiles apart broke each other's pathing and an in-flight
+        /// walk could be invalidated by someone else's rebuild. Each player now owns its own
+        /// lazily built window; the shared <see cref="Collision"/>/<see cref="Paths"/> pair
+        /// remains for tests, administration and NPC validation.
+        /// </remarks>
+        private readonly CollisionMap[] _playerCollision = new CollisionMap[MaxPlayers];
+        private readonly PathFinder[] _playerPaths = new PathFinder[MaxPlayers];
+
+        private volatile bool _stopped;
+        private int _tickThreadId;
+
         private readonly List<WorldEvent> _events = new List<WorldEvent>();
         private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _inputs =
             new System.Collections.Concurrent.ConcurrentQueue<Action>();
@@ -71,13 +89,14 @@ namespace DartScape.Game
         public Action<World> UpdateSender;
 
         /// <summary>
-        /// Collision for the area around the start point, and the pathfinder that uses it.
+        /// The shared collision window around the last explicit rebuild centre.
         /// </summary>
         /// <remarks>
-        /// Rebuilt whenever a player moves far enough that the local 104x104 window no longer
-        /// covers them. One map is enough while everyone is in the same part of the world,
-        /// which is the case for a single small world; a per-region map is the next step when
-        /// more than one group of players spreads out.
+        /// Player movement uses a per-player window (see <see cref="PathFinderFor"/>), so
+        /// players far apart cannot disturb each other. This shared window is used by tests,
+        /// by <see cref="RebuildCollision"/> callers and for validating NPC movement; its
+        /// doc used to claim it was the single map for all players, which was the source of
+        /// the cross-player breakage.
         /// </remarks>
         public CollisionMap Collision { get; private set; }
 
@@ -191,25 +210,155 @@ namespace DartScape.Game
             Log.Debug("World", "Collision rebuilt around {0},{1}.", centreX, centreY);
         }
 
+        /// <summary>Margin kept from a local window's border when walking, in tiles.</summary>
+        private const int WindowEdgeMargin = 20;
+
         /// <summary>
-        /// Rebuilds collision if a player has walked far enough from its centre.
+        /// True when <paramref name="position"/> lies inside the usable interior of
+        /// <paramref name="map"/>, away from the blocked border ring by <paramref name="margin"/>.
         /// </summary>
-        private void EnsureCollisionCovers(Player player)
+        private static bool InWindow(CollisionMap map, Position position, int margin)
+        {
+            int offsetX = position.X - map.BaseX;
+            int offsetY = position.Y - map.BaseY;
+
+            return offsetX >= margin && offsetX <= CollisionMap.Size - 1 - margin &&
+                   offsetY >= margin && offsetY <= CollisionMap.Size - 1 - margin;
+        }
+
+        /// <summary>Builds and installs a local collision window for one player.</summary>
+        private CollisionMap BuildPlayerWindow(Player player, int centreX, int centreY)
+        {
+            int baseX = centreX - CollisionMap.Size / 2;
+            int baseY = centreY - CollisionMap.Size / 2;
+            var map = new CollisionMap(baseX, baseY);
+
+            if (Map != null) Map.BuildCollision(map, centreX, centreY, CollisionMap.Size / 2);
+            else WorldTerrain.BuildCollision(map, centreX, centreY, CollisionMap.Size / 2);
+
+            int index = player.Index;
+            if (index >= 0 && index < MaxPlayers)
+            {
+                _playerCollision[index] = map;
+                _playerPaths[index] = new PathFinder(map);
+            }
+
+            return map;
+        }
+
+        /// <summary>
+        /// Returns the player's own collision window, rebuilding it around the player when
+        /// it is missing or the player has walked close to its border.
+        /// </summary>
+        /// <remarks>
+        /// Per-player windows mean another player's movement never replaces the map this
+        /// player's steps are validated against, so an in-flight walk cannot be silently
+        /// invalidated. The window is recentred before the player reaches the artificial
+        /// border of the old one, which otherwise looks like a wall and forces a resync.
+        /// </remarks>
+        private CollisionMap EnsurePlayerMovementWindow(Player player)
+        {
+            int index = player.Index;
+            if (index < 0 || index >= MaxPlayers)
+            {
+                // Outside the slot table (only possible in unit fixtures): fall back to
+                // the shared window so the caller still gets a usable map.
+                if (Collision == null) RebuildCollision(player.Position.X, player.Position.Y);
+                return Collision;
+            }
+
+            CollisionMap map = _playerCollision[index];
+            if (map == null) return BuildPlayerWindow(player, player.Position.X, player.Position.Y);
+
+            if (!InWindow(map, player.Position, 1))
+            {
+                return BuildPlayerWindow(player, player.Position.X, player.Position.Y);
+            }
+
+            // Recentre before the player is close enough to the border that a step could hit
+            // the synthetic border ring instead of the real terrain.
+            if (!InWindow(map, player.Position, WindowEdgeMargin))
+            {
+                return BuildPlayerWindow(player, player.Position.X, player.Position.Y);
+            }
+
+            return map;
+        }
+
+        /// <summary>
+        /// Returns a pathfinder whose window covers both the player and the destination, so
+        /// another player's rebuild can never invalidate this request.
+        /// </summary>
+        public PathFinder PathFinderFor(Player player, Position destination)
+        {
+            if (player == null) return Paths;
+
+            int index = player.Index;
+            if (index < 0 || index >= MaxPlayers)
+            {
+                EnsureSharedCollisionCovers(player.Position);
+                return Paths;
+            }
+
+            CollisionMap map = _playerCollision[index];
+            bool needsWindow = map == null ||
+                               !InWindow(map, player.Position, 1) ||
+                               !InWindow(map, destination, 1);
+
+            if (needsWindow)
+            {
+                int centreX = player.Position.X;
+                int centreY = player.Position.Y;
+
+                if (!destination.Equals(player.Position) && destination.Plane == player.Position.Plane)
+                {
+                    // A window centred midway between start and destination covers both for
+                    // any request within MaxWalkDistance (the longest walk the parser accepts).
+                    int midX = (player.Position.X + destination.X) / 2;
+                    int midY = (player.Position.Y + destination.Y) / 2;
+                    Position centre = new Position(midX, midY, player.Position.Plane);
+
+                    if (InWindowAround(centre, player.Position) && InWindowAround(centre, destination))
+                    {
+                        centreX = midX;
+                        centreY = midY;
+                    }
+                }
+
+                BuildPlayerWindow(player, centreX, centreY);
+            }
+
+            return _playerPaths[index];
+        }
+
+        /// <summary>True when a window centred at <paramref name="centre"/> has room for a point.</summary>
+        private static bool InWindowAround(Position centre, Position point)
+        {
+            int baseX = centre.X - CollisionMap.Size / 2;
+            int baseY = centre.Y - CollisionMap.Size / 2;
+            int offsetX = point.X - baseX;
+            int offsetY = point.Y - baseY;
+
+            return offsetX >= 1 && offsetX <= CollisionMap.Size - 2 &&
+                   offsetY >= 1 && offsetY <= CollisionMap.Size - 2;
+        }
+
+        /// <summary>
+        /// Recentres the shared collision window if <paramref name="position"/> is uncovered
+        /// or close to its border. Used for NPC movement validation; players use their own
+        /// windows.
+        /// </summary>
+        private void EnsureSharedCollisionCovers(Position position)
         {
             if (Collision == null)
             {
-                RebuildCollision(player.Position.X, player.Position.Y);
+                RebuildCollision(position.X, position.Y);
                 return;
             }
 
-            int dx = player.Position.X - _collisionCentreX;
-            int dy = player.Position.Y - _collisionCentreY;
-
-            // Rebuild once the player is within a comfortable margin of the edge, so the
-            // window always covers what they can see.
-            if (Math.Abs(dx) > CollisionMap.Size / 2 - 20 || Math.Abs(dy) > CollisionMap.Size / 2 - 20)
+            if (!InWindow(Collision, position, 1) || !InWindow(Collision, position, WindowEdgeMargin))
             {
-                RebuildCollision(player.Position.X, player.Position.Y);
+                RebuildCollision(position.X, position.Y);
             }
         }
 
@@ -328,12 +477,19 @@ namespace DartScape.Game
             if (player == null) return "no player";
 
             // A duplicate login takes over the old session, which is what players
-            // expect when they reconnect after a network drop.
+            // expect when they reconnect after a network drop. GameSession normally
+            // saves and evicts the old player before loading this one; this path covers
+            // direct callers (and any race) by notifying and dropping the old endpoint.
             Player existing = FindPlayer(player.NameKey);
             if (existing != null)
             {
                 Log.Info("World", "{0} logged in again; dropping the previous session.", existing.Name);
+                if (existing.Endpoint != null)
+                {
+                    existing.Endpoint.SendMessage("You have logged in from another location.");
+                }
                 RemovePlayer(existing, "replaced by a new login");
+                if (existing.Endpoint != null) existing.Endpoint.Disconnect("replaced by a new login");
             }
 
             if (PlayerCount >= _config.MaxPlayers) return "The world is full.";
@@ -350,7 +506,13 @@ namespace DartScape.Game
             player.RegionLoaded = false;
             player.LoginTimeUtc = DateTime.UtcNow;
             player.LastActivityUtc = DateTime.UtcNow;
-            player.Position = new Position(_config.StartX, _config.StartY, _config.StartPlane);
+
+            // A saved character keeps where it logged out and its current hitpoints; only
+            // a genuinely new character is placed at the configured start point.
+            if (!player.HasSavedCharacter)
+            {
+                player.Position = new Position(_config.StartX, _config.StartY, _config.StartPlane);
+            }
             player.LastPosition = player.Position;
             player.RecalculateLevels();
             if (player.Hitpoints <= 0) player.Hitpoints = player.MaxHitpoints;
@@ -364,11 +526,14 @@ namespace DartScape.Game
             // is drawn with default colours until something else marks it dirty.
             player.AppearanceDirty = true;
 
+            // Drop any collision window left behind by a previous occupant of this slot.
+            _playerCollision[index] = null;
+            _playerPaths[index] = null;
             _players[index] = player;
 
             // Give the new player a collision window before their first tick, so the very
             // first step they take is validated like every other.
-            EnsureCollisionCovers(player);
+            EnsurePlayerMovementWindow(player);
 
             AddEvent("login", player.Name + " logged in");
             Log.Info("World", "{0} joined at {1} ({2} online).", player.Name, player.Position, PlayerCount);
@@ -381,9 +546,16 @@ namespace DartScape.Game
         {
             if (player == null) return;
 
-            if (player.Index >= 0 && player.Index < _players.Length && _players[player.Index] == player)
+            int index = player.Index;
+            if (index >= 0 && index < _players.Length && _players[index] == player)
             {
-                _players[player.Index] = null;
+                _players[index] = null;
+            }
+
+            if (index >= 0 && index < _playerCollision.Length)
+            {
+                _playerCollision[index] = null;
+                _playerPaths[index] = null;
             }
 
             if (player.Online)
@@ -412,13 +584,31 @@ namespace DartScape.Game
             return _npcs[index];
         }
 
-        /// <summary>Spawns an NPC of the given definition at a position.</summary>
+        /// <summary>
+        /// Spawns an NPC of the given definition at a position.
+        /// </summary>
+        /// <remarks>
+        /// The tile must be standable ground and unoccupied. Spawning blindly let the
+        /// <c>::npc</c> command drop NPCs inside walls, water and other entities.
+        /// </remarks>
         public Npc SpawnNpc(int definitionId, Position position)
         {
             NpcDefinition def = DefinitionLoader.Npc(definitionId);
             if (def == null)
             {
                 Log.Warning("World", "No NPC definition {0}.", definitionId);
+                return null;
+            }
+
+            if (!CanStand(position))
+            {
+                Log.Debug("World", "Refusing NPC {0} spawn at unwalkable {1}.", definitionId, position);
+                return null;
+            }
+
+            if (IsTileOccupied(position, null))
+            {
+                Log.Debug("World", "Refusing NPC {0} spawn at occupied {1}.", definitionId, position);
                 return null;
             }
 
@@ -472,6 +662,26 @@ namespace DartScape.Game
                 for (int i = 0; i < _npcs.Length; i++) if (_npcs[i] != null) count++;
                 return count;
             }
+        }
+
+        /// <summary>True when a player or another live NPC already occupies the tile.</summary>
+        private bool IsTileOccupied(Position position, Npc ignore)
+        {
+            for (int i = 0; i < _players.Length; i++)
+            {
+                Player p = _players[i];
+                if (p == null || !p.Online) continue;
+                if (p.Position.Equals(position)) return true;
+            }
+
+            for (int i = 1; i < _npcs.Length; i++)
+            {
+                Npc n = _npcs[i];
+                if (n == null || n == ignore || n.Dead) continue;
+                if (n.Position.Equals(position)) return true;
+            }
+
+            return false;
         }
 
         // -- ground items -----------------------------------------------------
@@ -565,6 +775,9 @@ namespace DartScape.Game
                     else
                     {
                         list.RemoveAt(i);
+                        // Drop the tile's entry once it is empty; keeping it made the
+                        // dictionary grow by one entry for every tile ever used.
+                        if (list.Count == 0) _groundItems.Remove(key);
                         BroadcastGroundItemRemove(position, itemId);
                     }
                     return true;
@@ -629,18 +842,92 @@ namespace DartScape.Game
 
         // -- the tick ---------------------------------------------------------
 
+        /// <summary>True while the caller is executing inside <see cref="Tick"/> or a queued action.</summary>
+        public bool IsTickThread
+        {
+            get { return _tickThreadId != 0 && _tickThreadId == System.Threading.Thread.CurrentThread.ManagedThreadId; }
+        }
+
+        /// <summary>True once the tick thread has been stopped for shutdown.</summary>
+        public bool IsStopped
+        {
+            get { return _stopped; }
+        }
+
+        /// <summary>
+        /// Stops accepting queued work and marks the world as no longer ticking.
+        /// Called by shutdown after the tick loop has been asked to stop; the shutdown
+        /// path saves every online player itself, so late disconnect cleanup must not try
+        /// to queue removals that will never run.
+        /// </summary>
+        public void Stop()
+        {
+            _stopped = true;
+        }
+
         /// <summary>
         /// Queues an action to run at the start of the next tick, on the world thread.
         /// </summary>
         /// <remarks>
-        /// Connection threads never touch world state directly. They hand a closure to
-        /// this queue, and the tick loop executes it with exclusive access. That is the
-        /// whole concurrency model, and it is why nothing in the game logic needs a lock.
+        /// Connection, HTTP and console threads never touch world state directly. They hand a
+        /// closure to this queue, and the tick loop executes it with exclusive access. That is
+        /// the whole concurrency model, and it is why nothing in the game logic needs a lock.
         /// </remarks>
         public void Enqueue(Action action)
         {
-            if (action == null) return;
+            if (action == null || _stopped) return;
             _inputs.Enqueue(action);
+        }
+
+        /// <summary>
+        /// Runs <paramref name="action"/> on the tick thread and waits for it to finish.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// This is how a session thread waits for a login or logout step without the tick
+        /// thread ever waiting on it. The action is enqueued and the caller waits on a
+        /// <see cref="System.Threading.ManualResetEventSlim"/> with a timeout, so a stopped
+        /// or wedged tick degrades into a failure rather than a deadlocked process.
+        /// </para>
+        /// <para>
+        /// When the caller is already the tick thread the action runs inline: waiting for the
+        /// next tick from inside the current tick would deadlock. Exceptions from the action
+        /// are rethrown on the waiting caller after the event is set.
+        /// </para>
+        /// </remarks>
+        /// <returns><c>true</c> when the action ran; <c>false</c> on timeout or when stopped.</returns>
+        public bool RunOnTick(Action action, int timeoutMs)
+        {
+            if (action == null) return false;
+            if (IsTickThread)
+            {
+                action();
+                return true;
+            }
+            if (_stopped) return false;
+
+            var done = new System.Threading.ManualResetEventSlim(false);
+            Exception failure = null;
+
+            Enqueue(() =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            });
+
+            if (!done.Wait(timeoutMs)) return false;
+            if (failure != null) throw new InvalidOperationException("Queued world action failed.", failure);
+            return true;
         }
 
         /// <summary>Number of actions waiting for the next tick.</summary>
@@ -673,30 +960,75 @@ namespace DartScape.Game
         /// </summary>
         public void Tick()
         {
+            _tickThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
             _tickCount++;
             DateTime started = DateTime.UtcNow;
 
+            // Each phase is isolated. A fault in one player's combat must not skip the
+            // remaining players, the NPC tick, ground item decay or the outgoing updates;
+            // the old single try/catch around the whole tick contradicted that promise.
+            try { DrainInputs(); }
+            catch (Exception ex) { Log.Exception("World", ex, "Tick " + _tickCount + " input phase failed"); }
+
+            try { TickPlayers(); }
+            catch (Exception ex) { Log.Exception("World", ex, "Tick " + _tickCount + " player phase failed"); }
+
+            try { TickNpcs(); }
+            catch (Exception ex) { Log.Exception("World", ex, "Tick " + _tickCount + " NPC phase failed"); }
+
+            try { TickGroundItems(); }
+            catch (Exception ex) { Log.Exception("World", ex, "Tick " + _tickCount + " ground item phase failed"); }
+
             try
             {
-                DrainInputs();
-                TickPlayers();
-                TickNpcs();
-                TickGroundItems();
-
                 Action<World> sender = UpdateSender;
                 if (sender != null) sender(this);
             }
-            catch (Exception ex)
+            catch (Exception ex) { Log.Exception("World", ex, "Tick " + _tickCount + " update phase failed"); }
+
+            try
             {
-                // A fault in one tick must not kill the server; the supervisor will
-                // only step in if this keeps happening.
-                Log.Exception("World", ex, "Tick " + _tickCount + " failed");
+                // Update flags are cleared at the END of the tick, after the encoder has
+                // sent them. Packet handlers run during DrainInputs and set chat, hit
+                // splats, animations and Teleported; clearing at the start of the player
+                // and NPC ticks wiped that state before sender(this) could ever see it.
+                // Clearing here means everything set this tick is encoded exactly once
+                // and the next tick starts clean, with Teleported still lasting one tick.
+                ClearEntityUpdateFlags();
             }
+            catch (Exception ex) { Log.Exception("World", ex, "Tick " + _tickCount + " flag clearing failed"); }
 
             _lastTickMs = (DateTime.UtcNow - started).TotalMilliseconds;
             _tickHistory[_tickHistoryPos] = _lastTickMs;
             _tickHistoryPos = (_tickHistoryPos + 1) % _tickHistory.Length;
             if (_tickHistoryCount < _tickHistory.Length) _tickHistoryCount++;
+        }
+
+        /// <summary>
+        /// Clears every entity's one-tick update state once a tick has been encoded.
+        /// </summary>
+        /// <remarks>
+        /// Runs after <c>sender(this)</c> rather than at the start of the entity ticks, so
+        /// flags set by packet handlers during <see cref="DrainInputs"/> (and by combat or
+        /// movement during the tick) survive long enough for the encoder to send them.
+        /// </remarks>
+        private void ClearEntityUpdateFlags()
+        {
+            for (int i = 0; i < _players.Length; i++)
+            {
+                Player player = _players[i];
+                if (player == null) continue;
+                try { player.ClearUpdateFlags(); }
+                catch (Exception ex) { Log.Exception("World", ex, "Clearing flags for " + player.Name); }
+            }
+
+            for (int i = 0; i < _npcs.Length; i++)
+            {
+                Npc npc = _npcs[i];
+                if (npc == null) continue;
+                try { npc.ClearUpdateFlags(); }
+                catch (Exception ex) { Log.Exception("World", ex, "Clearing flags for " + npc.Name); }
+            }
         }
 
         private void TickPlayers()
@@ -706,36 +1038,48 @@ namespace DartScape.Game
                 Player player = _players[i];
                 if (player == null || !player.Online) continue;
 
-                player.TicksSinceAction++;
-                player.ClearUpdateFlags();
-
-                if (player.IsDead)
+                try
                 {
-                    TickDeath(player);
-                    continue;
+                    TickPlayer(player);
                 }
-
-                TickRegeneration(player);
-                TickMovement(player);
-                TickCombat(player);
-
-                // A queued action may be waiting for a walk to finish, but it can also be
-                // waiting for nothing at all — the target died, or the player was already in
-                // range. Checking it every tick, not only while walking, is what lets it be
-                // dropped instead of sitting there for ever.
-                TryPendingAction(player);
-
-                // Level-up dialogue is queued by AddExperience.
-                if (player.PendingLevelUps.Count > 0)
+                catch (Exception ex)
                 {
-                    foreach (int skill in player.PendingLevelUps)
-                    {
-                        SendLevelUp(player, skill);
-                        AddEvent("levelup", player.Name + " reached level " + player.BaseLevel[skill] +
-                                           " " + Skills.Names[skill]);
-                    }
-                    player.PendingLevelUps.Clear();
+                    // Isolate one player's fault from the rest of the world.
+                    Log.Exception("World", ex, "Tick failed for player " + (player.Name ?? "?"));
                 }
+            }
+        }
+
+        private void TickPlayer(Player player)
+        {
+            player.TicksSinceAction++;
+
+            if (player.IsDead)
+            {
+                TickDeath(player);
+                return;
+            }
+
+            TickRegeneration(player);
+            TickMovement(player);
+            TickCombat(player);
+
+            // A queued action may be waiting for a walk to finish, but it can also be
+            // waiting for nothing at all — the target died, or the player was already in
+            // range. Checking it every tick, not only while walking, is what lets it be
+            // dropped instead of sitting there for ever.
+            TryPendingAction(player);
+
+            // Level-up dialogue is queued by AddExperience.
+            if (player.PendingLevelUps.Count > 0)
+            {
+                foreach (int skill in player.PendingLevelUps)
+                {
+                    SendLevelUp(player, skill);
+                    AddEvent("levelup", player.Name + " reached level " + player.BaseLevel[skill] +
+                                       " " + Skills.Names[skill]);
+                }
+                player.PendingLevelUps.Clear();
             }
         }
 
@@ -798,7 +1142,11 @@ namespace DartScape.Game
             if (player.Hitpoints < player.MaxHitpoints)
             {
                 // One hitpoint every 100 ticks (a minute at 600 ms), as in the original.
-                if (_tickCount % 100 == 0) player.Hitpoints++;
+                if (_tickCount % 100 == 0)
+                {
+                    player.Hitpoints++;
+                    SendSkillUpdate(player, Skills.Hitpoints);
+                }
             }
 
             if (player.RunEnergy < 10000 && _tickCount % 6 == 0) player.RunEnergy += 100;
@@ -821,10 +1169,14 @@ namespace DartScape.Game
         {
             if (player.Waypoints.Count == 0 && !player.HasWalkDestination) return;
 
-            EnsureCollisionCovers(player);
+            EnsurePlayerMovementWindow(player);
 
             ContinueWalk(player);
             if (player.Waypoints.Count == 0) return;
+
+            // ContinueWalk may have rebuilt the window around a far destination; recentre
+            // for movement so a step near the border cannot hit the synthetic ring.
+            CollisionMap collision = EnsurePlayerMovementWindow(player);
 
             int steps = player.RunEnabled && player.RunEnergy > 0 ? 2 : 1;
 
@@ -832,11 +1184,11 @@ namespace DartScape.Game
             {
                 Position next = player.Waypoints[0];
 
-                // Every step is validated against the server's own collision map, even
+                // Every step is validated against this player's own collision window, even
                 // though the client already pathfound. The client's map is a copy; a client
                 // that lies about its path must not be able to walk through a wall, and this
                 // is the only place that can be enforced.
-                if (Collision != null && !Collision.CanStep(player.Position.X, player.Position.Y, next.X, next.Y))
+                if (collision == null || !collision.CanStep(player.Position.X, player.Position.Y, next.X, next.Y))
                 {
                     Log.Debug("World", "{0} tried to step into a blocked tile at {1}.", player.Name, next);
                     player.StopWalking();
@@ -934,11 +1286,11 @@ namespace DartScape.Game
         /// Keeps walking when the waypoint queue empties before the destination is reached.
         /// </summary>
         /// <remarks>
-        /// A path is capped at 25 tiles, so a request that long leaves the player one tile short
-        /// if the queue is simply allowed to run out. Because the client walks itself, that one
-        /// tile never gets corrected and the two positions stay out of step until something else
-        /// forces a resync. Re-pathing from the new position costs one search per path and makes
-        /// the server actually arrive.
+        /// A walk packet carries at most 25 corner waypoints, and a single local collision
+        /// window is finite, so a request can leave the queue empty before the player arrives.
+        /// Because the client walks itself, stopping early leaves the two positions out of
+        /// step until something else forces a resync. Re-pathing from the new position against
+        /// a window covering both start and destination makes the server actually arrive.
         /// </remarks>
         private void ContinueWalk(Player player)
         {
@@ -952,7 +1304,7 @@ namespace DartScape.Game
             }
 
             Position destination = player.WalkDestination;
-            player.WalkTo(destination, Paths);
+            player.WalkTo(destination, PathFinderFor(player, destination));
 
             // Nothing reachable: stop rather than searching again every tick for ever.
             if (player.Waypoints.Count == 0) player.HasWalkDestination = false;
@@ -971,10 +1323,16 @@ namespace DartScape.Game
                     return;
                 }
 
-                if (!player.IsAdjacentTo(target.Position))
+                if (!NpcActions.IsInReach(player, target))
                 {
-                    // Walk towards the target rather than giving up immediately.
-                    if (player.Waypoints.Count == 0) player.WalkTo(target.Position, Paths);
+                    // Walk beside the footprint, not onto the NPC's own tile. PathFinderFor
+                    // returns a window that covers both the player and the target.
+                    if (player.Waypoints.Count == 0)
+                    {
+                        int size = Math.Max(1, target.Size);
+                        player.WalkToAdjacent(target.Position, size, size,
+                            PathFinderFor(player, target.Position));
+                    }
                     return;
                 }
 
@@ -992,7 +1350,10 @@ namespace DartScape.Game
 
                 if (!player.IsAdjacentTo(target.Position))
                 {
-                    if (player.Waypoints.Count == 0) player.WalkTo(target.Position, Paths);
+                    if (player.Waypoints.Count == 0)
+                    {
+                        player.WalkTo(target.Position, PathFinderFor(player, target.Position));
+                    }
                     return;
                 }
 
@@ -1008,69 +1369,105 @@ namespace DartScape.Game
                 Npc npc = _npcs[i];
                 if (npc == null) continue;
 
-                npc.ClearUpdateFlags();
-
-                if (npc.Dead)
+                try
                 {
-                    npc.TicksUntilRespawn--;
-                    if (npc.TicksUntilRespawn <= 0) npc.Respawn();
-                    continue;
+                    TickNpc(npc);
                 }
-
-                if (npc.AttackDelay > 0) npc.AttackDelay--;
-
-                if (npc.TargetPlayer >= 0)
+                catch (Exception ex)
                 {
-                    Player target = PlayerAt(npc.TargetPlayer);
-                    if (target == null || !target.Online || target.IsDead)
-                    {
-                        npc.TargetPlayer = -1;
-                    }
-                    else if (npc.IsAdjacentTo(target.Position))
-                    {
-                        npc.FaceTile = target.Position;
-                        if (npc.AttackDelay <= 0) Combat.NpcAttacksPlayer(this, npc, target);
-                    }
-                    else
-                    {
-                        StepNpcTowards(npc, target.Position);
-                    }
-                    continue;
+                    // One NPC's fault must not stop every other NPC or the ground item phase.
+                    Log.Exception("World", ex, "Tick failed for NPC " + (npc.Name ?? "?"));
                 }
-
-                // Idle wandering.
-                if (npc.WanderCooldown > 0)
-                {
-                    npc.WanderCooldown--;
-                    continue;
-                }
-
-                if (npc.Definition != null && npc.Definition.Aggressive)
-                {
-                    Player nearby = FindNearestPlayer(npc.Position, 6);
-                    if (nearby != null && !nearby.IsDead)
-                    {
-                        npc.TargetPlayer = nearby.Index;
-                        continue;
-                    }
-                }
-
-                npc.WanderCooldown = _random.Next(8, 30);
-                int dx = _random.Next(-1, 2);
-                int dy = _random.Next(-1, 2);
-                if (dx == 0 && dy == 0) continue;
-
-                Position next = new Position(npc.Position.X + dx, npc.Position.Y + dy, npc.Position.Plane);
-                if (next.ChebyshevDistance(npc.SpawnPosition) > 6) continue;
-
-                int direction = Direction.Between(npc.Position, next);
-                if (direction < 0) continue;
-
-                npc.Position = next;
-                npc.MovedThisTick = true;
-                npc.FirstStepDirection = direction;
-                npc.FaceDirection = direction;
             }
+        }
+
+        private void TickNpc(Npc npc)
+        {
+            if (npc.Dead)
+            {
+                npc.TicksUntilRespawn--;
+                if (npc.TicksUntilRespawn <= 0) npc.Respawn();
+                return;
+            }
+
+            if (npc.AttackDelay > 0) npc.AttackDelay--;
+
+            if (npc.TargetPlayer >= 0)
+            {
+                Player target = PlayerAt(npc.TargetPlayer);
+                if (target == null || !target.Online || target.IsDead)
+                {
+                    npc.TargetPlayer = -1;
+                }
+                else if (npc.IsAdjacentTo(target.Position))
+                {
+                    npc.FaceTile = target.Position;
+                    if (npc.AttackDelay <= 0) Combat.NpcAttacksPlayer(this, npc, target);
+                }
+                else
+                {
+                    StepNpcTowards(npc, target.Position);
+                }
+                return;
+            }
+
+            // Idle wandering.
+            if (npc.WanderCooldown > 0)
+            {
+                npc.WanderCooldown--;
+                return;
+            }
+
+            if (npc.Definition != null && npc.Definition.Aggressive)
+            {
+                Player nearby = FindNearestPlayer(npc.Position, 6);
+                if (nearby != null && !nearby.IsDead)
+                {
+                    npc.TargetPlayer = nearby.Index;
+                    return;
+                }
+            }
+
+            npc.WanderCooldown = _random.Next(8, 30);
+            int dx = _random.Next(-1, 2);
+            int dy = _random.Next(-1, 2);
+            if (dx == 0 && dy == 0) return;
+
+            Position next = new Position(npc.Position.X + dx, npc.Position.Y + dy, npc.Position.Plane);
+            if (next.ChebyshevDistance(npc.SpawnPosition) > 6) return;
+
+            TryMoveNpc(npc, next);
+        }
+
+        /// <summary>
+        /// Moves an NPC one tile if the step is legal. Uses the same collision and
+        /// floor/water rules as player movement, plus an occupancy check.
+        /// </summary>
+        private bool TryMoveNpc(Npc npc, Position next)
+        {
+            if (npc == null || next.Plane != npc.Position.Plane) return false;
+            if (Math.Abs(next.X - npc.Position.X) > 1 || Math.Abs(next.Y - npc.Position.Y) > 1) return false;
+            if (next.Equals(npc.Position)) return false;
+
+            EnsureSharedCollisionCovers(npc.Position);
+            if (Collision == null || !Collision.CanStep(npc.Position.X, npc.Position.Y, next.X, next.Y)) return false;
+
+            if (Map != null)
+            {
+                TileInfo tile = Map.GetTile(next.X, next.Y);
+                if (!tile.Exists || tile.Water) return false;
+            }
+
+            if (IsTileOccupied(next, npc)) return false;
+
+            int direction = Direction.Between(npc.Position, next);
+            if (direction < 0) return false;
+
+            npc.Position = next;
+            npc.MovedThisTick = true;
+            npc.FirstStepDirection = direction;
+            npc.FaceDirection = direction;
+            return true;
         }
 
         private void StepNpcTowards(Npc npc, Position target)
@@ -1079,14 +1476,24 @@ namespace DartScape.Game
             int dy = Math.Sign(target.Y - npc.Position.Y);
             if (dx == 0 && dy == 0) return;
 
-            Position next = new Position(npc.Position.X + dx, npc.Position.Y + dy, npc.Position.Plane);
-            int direction = Direction.Between(npc.Position, next);
-            if (direction < 0) return;
+            // Try the diagonal first, then the two orthogonal alternatives, so a blocked
+            // diagonal still lets the NPC slide around the obstacle instead of stopping.
+            if (dx != 0 && dy != 0 &&
+                TryMoveNpc(npc, new Position(npc.Position.X + dx, npc.Position.Y + dy, npc.Position.Plane)))
+            {
+                return;
+            }
 
-            npc.Position = next;
-            npc.MovedThisTick = true;
-            npc.FirstStepDirection = direction;
-            npc.FaceDirection = direction;
+            if (dx != 0 &&
+                TryMoveNpc(npc, new Position(npc.Position.X + dx, npc.Position.Y, npc.Position.Plane)))
+            {
+                return;
+            }
+
+            if (dy != 0)
+            {
+                TryMoveNpc(npc, new Position(npc.Position.X, npc.Position.Y + dy, npc.Position.Plane));
+            }
         }
 
         /// <summary>Finds the closest live player within <paramref name="radius"/> tiles.</summary>
@@ -1114,6 +1521,7 @@ namespace DartScape.Game
         private void TickGroundItems()
         {
             var expired = new List<KeyValuePair<int, WorldItem>>();
+            var emptyTiles = new List<int>();
 
             lock (_groundLock)
             {
@@ -1131,13 +1539,24 @@ namespace DartScape.Game
                             kv.Value.RemoveAt(i);
                         }
                     }
+
+                    if (kv.Value.Count == 0) emptyTiles.Add(kv.Key);
                 }
+
+                for (int i = 0; i < emptyTiles.Count; i++) _groundItems.Remove(emptyTiles[i]);
             }
 
             foreach (KeyValuePair<int, WorldItem> entry in expired)
             {
-                Position position = Position.Unpack(entry.Key);
-                BroadcastGroundItemRemove(position, entry.Value.ItemId);
+                try
+                {
+                    Position position = Position.Unpack(entry.Key);
+                    BroadcastGroundItemRemove(position, entry.Value.ItemId);
+                }
+                catch (Exception ex)
+                {
+                    Log.Exception("World", ex, "Broadcasting expired ground item failed");
+                }
             }
         }
 
@@ -1148,16 +1567,14 @@ namespace DartScape.Game
         {
             if (player == null || damage <= 0) return;
 
+            // The Hitpoints setter mirrors the value into CurrentLevel[Skills.Hitpoints];
+            // Hitpoints is authoritative and never goes below zero.
             player.Hitpoints -= damage;
-            if (player.Hitpoints < 0) player.Hitpoints = 0;
-
-            // Keep the skill array in step: the client renders the hitpoints skill from
-            // CurrentLevel, and the death check reads it too.
-            player.CurrentLevel[Skills.Hitpoints] = player.Hitpoints;
 
             player.DamageToShow = damage;
             player.DamageType = type;
             player.UpdateMask |= PlayerUpdateFlags.HitUpdate;
+            SendSkillUpdate(player, Skills.Hitpoints);
 
             if (player.Hitpoints <= 0)
             {
@@ -1237,8 +1654,13 @@ namespace DartScape.Game
 
                 int amount = stack.Amount;
                 payload.WriteSmart(i);
-                if (amount > 254) payload.WriteByte(255);
-                payload.WriteSmart(amount > 254 ? 0 : amount);
+
+                // Amounts below 255 travel in one byte; 255 is the marker that a 32-bit
+                // amount follows. The old scheme wrote 0xFF and then a zero smart, which the
+                // client's ReadSmart consumed as the two bytes of a short and decoded as
+                // 32512. Both sides now agree: byte, optional int, then the item id.
+                payload.WriteByte(amount < 255 ? amount : 255);
+                if (amount >= 255) payload.WriteInt(amount);
                 payload.WriteShort(stack.Id + 1);
             }
 
@@ -1387,27 +1809,60 @@ namespace DartScape.Game
 
         // -- interaction ------------------------------------------------------
 
-        /// <summary>Attempts to pick an item up off the ground.</summary>
-        public bool PickupGroundItem(Player player, Position position, int itemId)
+        /// <summary>True when a visible, pickable item of this type lies on the tile.</summary>
+        public bool HasPickupableItem(Player player, Position position, int itemId)
         {
-            if (player == null || player.IsDead) return false;
-            if (!player.Position.IsWithin(position, 2)) return false;
+            return FindGroundItem(player, position, itemId) != null;
+        }
+
+        private WorldItem FindGroundItem(Player player, Position position, int itemId)
+        {
+            if (player == null) return null;
 
             List<WorldItem> items = ItemsAt(position);
-            WorldItem found = null;
             long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
 
             for (int i = 0; i < items.Count; i++)
             {
                 if (items[i].ItemId != itemId) continue;
                 if (items[i].OwnerName != null && items[i].OwnerName != player.NameKey && now < items[i].OwnerUntilMs) continue;
-                found = items[i];
-                break;
+                return items[i];
             }
 
+            return null;
+        }
+
+        /// <summary>
+        /// True when the inventory can accept at least part of a pickup. A full inventory
+        /// still has room for a stackable item that already has a slot.
+        /// </summary>
+        private static bool HasRoomFor(Player player, int itemId)
+        {
+            ItemContainer inventory = player.Inventory;
+            if (!inventory.IsFull) return true;
+
+            ItemDefinition def = DefinitionLoader.Item(itemId);
+            if (def == null || !def.Stackable) return false;
+
+            for (int i = 0; i < inventory.Size; i++)
+            {
+                ItemStack stack = inventory[i];
+                if (stack.Id == itemId && stack.Amount < int.MaxValue) return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>Attempts to pick an item up off the ground.</summary>
+        public bool PickupGroundItem(Player player, Position position, int itemId)
+        {
+            if (player == null || player.IsDead) return false;
+            if (!player.Position.IsWithin(position, 2)) return false;
+
+            WorldItem found = FindGroundItem(player, position, itemId);
             if (found == null) return false;
 
-            if (player.Inventory.IsFull)
+            if (!HasRoomFor(player, itemId))
             {
                 SendMessage(player, "You don't have enough inventory space.");
                 return false;

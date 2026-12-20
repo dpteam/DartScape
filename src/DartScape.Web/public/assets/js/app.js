@@ -387,7 +387,7 @@
     var world = data.world || {};
     var server = data.server || {};
     var online = server.online !== false;
-    var relayOnline = server.relayOnline !== false;
+    var relayOnline = server.relayOnline === true;
 
     var region = world.region
       ? '<span class="tag tag--muted">' + esc(world.region) + '</span>'
@@ -856,7 +856,7 @@
     renderEvents(data.events);
     renderSkills(data.skillTotals);
 
-    setText(byId('about-logins'), fmtInt(data.logins24h));
+    setText(byId('about-logins'), fmtInt(data.recentLogins));
     setText(byId('about-rev'), data.revision === null || data.revision === undefined ? '—' : String(data.revision));
     setText(byId('foot-version'), 'v' + (data.version || '—'));
     setText(byId('foot-rev'), 'revision ' +

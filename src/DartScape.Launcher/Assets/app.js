@@ -58,7 +58,10 @@ var Launcher = (function () {
     }
 
     if (name === 'worlds') {
-      state.worlds = parseJson(payload) || [];
+      var list = parseJson(payload);
+      // Without native JSON the flat parser cannot read an array; show the empty
+      // state rather than a half-built row.
+      state.worlds = (list instanceof Array) ? list : [];
       renderWorlds();
       return;
     }
@@ -94,13 +97,129 @@ var Launcher = (function () {
 
   /* ---------------------------------------------------------------- helpers */
 
+  // IE8 and newer ship a native JSON object; IE7 does not. Feature-detect it and
+  // fall back to a flat serializer/parser that emits what the host already reads
+  // ({"key":"value",...}) so the settings and the play verb survive on the oldest
+  // engine this launcher targets. Nested payloads (the worlds array) are not part
+  // of the flat contract: without native JSON they parse as the empty list rather
+  // than crashing.
+  var HAS_JSON = typeof JSON !== 'undefined' && JSON.parse && JSON.stringify;
+
+  function stringifyJson(value) {
+    if (HAS_JSON) return JSON.stringify(value);
+    return stringifyFlat(value);
+  }
+
   function parseJson(text) {
     if (!text) return null;
-    try {
-      return JSON.parse(text);
-    } catch (e) {
-      return null;
+    if (HAS_JSON) {
+      try { return JSON.parse(text); } catch (e) { return null; }
     }
+    return parseFlat(text);
+  }
+
+  // -- flat fallbacks (IE7) ------------------------------------------------
+
+  function quoteFlat(text) {
+    var s = String(text === undefined || text === null ? '' : text);
+    var out = '"';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charAt(i);
+      var code = s.charCodeAt(i);
+      if (c === '"') out += '\\"';
+      else if (c === '\\') out += '\\\\';
+      else if (c === '\n') out += '\\n';
+      else if (c === '\r') out += '\\r';
+      else if (c === '\t') out += '\\t';
+      else if (code < 32) out += '\\u' + ('000' + code.toString(16)).slice(-4);
+      else out += c;
+    }
+    return out + '"';
+  }
+
+  function valueFlat(v) {
+    if (typeof v === 'number') return isFinite(v) ? String(v) : '0';
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    return quoteFlat(v);
+  }
+
+  function stringifyFlat(obj) {
+    var parts = [];
+    for (var key in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+      parts.push(quoteFlat(key) + ':' + valueFlat(obj[key]));
+    }
+    return '{' + parts.join(',') + '}';
+  }
+
+  function isFlatWhitespace(text, i) {
+    var c = text.charAt(i);
+    return c === ' ' || c === '\t' || c === '\n' || c === '\r';
+  }
+
+  // Mirrors the host's ParseFlatJson: one level of {"key":value} pairs, with the
+  // same escapes. Booleans and numbers arrive as bare tokens on the wire, so they
+  // are coerced back to their real types for the callers.
+  function parseFlat(text) {
+    if (!text) return null;
+
+    var result = {};
+    var i = text.indexOf('{');
+    if (i < 0) return null;
+    i++;
+
+    while (i < text.length) {
+      while (i < text.length && (text.charAt(i) === ',' || isFlatWhitespace(text, i))) i++;
+      if (i >= text.length || text.charAt(i) === '}') break;
+      if (text.charAt(i) !== '"') break;
+
+      var keyStart = ++i;
+      while (i < text.length && text.charAt(i) !== '"') i++;
+      var key = text.substring(keyStart, i);
+      i++;
+
+      while (i < text.length && (isFlatWhitespace(text, i) || text.charAt(i) === ':')) i++;
+      if (i >= text.length) break;
+
+      var value;
+      if (text.charAt(i) === '"') {
+        i++;
+        var sb = '';
+        while (i < text.length && text.charAt(i) !== '"') {
+          var c = text.charAt(i);
+          if (c === '\\' && i + 1 < text.length) {
+            i++;
+            var escaped = text.charAt(i);
+            if (escaped === 'n') sb += '\n';
+            else if (escaped === 'r') sb += '\r';
+            else if (escaped === 't') sb += '\t';
+            else if (escaped === '"') sb += '"';
+            else if (escaped === '\\') sb += '\\';
+            else sb += escaped;
+          } else {
+            sb += c;
+          }
+          i++;
+        }
+        i++;
+        value = sb;
+      } else {
+        var valueStart = i;
+        while (i < text.length && text.charAt(i) !== ',' && text.charAt(i) !== '}') i++;
+        value = text.substring(valueStart, i).replace(/^\s+|\s+$/g, '');
+      }
+
+      result[key] = coerceFlat(value);
+    }
+
+    return result;
+  }
+
+  function coerceFlat(value) {
+    if (value === 'true') return true;
+    if (value === 'false') return false;
+    if (/^-?\d+(\.\d+)?$/.test(value)) return Number(value);
+    return value;
   }
 
   function $(id) {
@@ -135,7 +254,9 @@ var Launcher = (function () {
     var pill = $('pingPill');
     if (!pill) return;
 
-    if (ok && ms > 0) {
+    // ok alone decides: the host reports a whole-probe latency with a floor of 1 ms,
+    // so a reachable server can never show 0 here and fall into the red branch.
+    if (ok) {
       pill.className = 'pill ok';
       pill.innerHTML = 'online &middot; ' + ms + ' ms';
       setStatus(via ? ('Reached ' + via + '.') : 'Server is reachable.', false);
@@ -239,7 +360,7 @@ var Launcher = (function () {
   }
 
   function saveSettings() {
-    send('saveSettings', JSON.stringify(collectSettings()));
+    send('saveSettings', stringifyJson(collectSettings()));
     setStatus('Settings saved.', false);
   }
 
@@ -252,29 +373,38 @@ var Launcher = (function () {
   function play() {
     if (state.busy) return;
 
-    var settings = collectSettings();
+    try {
+      var settings = collectSettings();
 
-    if (!settings.name) {
-      setStatus('Enter a username first.', true);
-      $('name').focus();
-      return;
+      if (!settings.name) {
+        setStatus('Enter a username first.', true);
+        $('name').focus();
+        return;
+      }
+
+      if (!settings.password) {
+        setStatus('Enter a password first.', true);
+        $('password').focus();
+        return;
+      }
+
+      if (!settings.server) {
+        setStatus('Enter a server address first.', true);
+        $('server').focus();
+        return;
+      }
+
+      setStatus('Starting DartScape...', false);
+      setBusy(true);
+
+      // The flat fallback exists for MSHTML without a native JSON object (IE7);
+      // the try/catch is a belt for a page running outside the launcher at all,
+      // where send() can throw before the bridge exists.
+      send('play', stringifyJson(settings));
+    } catch (e) {
+      setBusy(false);
+      setStatus('The launcher could not reach the host. Restart the launcher.', true);
     }
-
-    if (!settings.password) {
-      setStatus('Enter a password first.', true);
-      $('password').focus();
-      return;
-    }
-
-    if (!settings.server) {
-      setStatus('Enter a server address first.', true);
-      $('server').focus();
-      return;
-    }
-
-    setStatus('Starting DartScape...', false);
-    setBusy(true);
-    send('play', JSON.stringify(settings));
   }
 
   function ping() {

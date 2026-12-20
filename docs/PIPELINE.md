@@ -1,4 +1,4 @@
-﻿# DartScape вЂ” pipeline
+# DartScape — pipeline
 
 What is done, what is missing, and in what order the missing pieces should be
 built. This document is the plan of record; if it disagrees with the code, the
@@ -27,7 +27,8 @@ code is right and this file is stale.
 | Accounts | created on first login, PBKDF2 passwords, privilege levels |
 | Persistence | atomic per-character INI, full inventory/equipment/bank |
 | World | 600 ms tick, queued input, players, NPCs, ground items, world events |
-| Movement | waypoint walking, running with energy, direction encoding |
+| Landscape | real terrain, objects and floor definitions loaded from cache store 4 |
+| Movement | waypoint walking, running with energy, direction encoding, BFS pathfinding, server-side collision validation |
 | Combat | melee both directions, authentic hit-chance roll, XP awards, drops |
 | Skills | all 21, authentic XP curve, level-up dialogues, restore on respawn |
 | Death | item drop (keeps three most valuable), respawn at start |
@@ -40,10 +41,10 @@ code is right and this file is stale.
 
 | Area | State |
 |---|---|
-| Renderer | software framebuffer, one blit per frame, no GPU dependency |
+| Renderer | software framebuffer, isometric heightfield with corner heights and walls, one blit per frame, no GPU dependency |
 | Text | GDI+ rendered once per distinct string, cached, LRU eviction |
 | World view | interpolated tiles, humanoid avatars, overhead chat, hit bars |
-| Minimap | terrain from the same hash as the world, entity dots, compass |
+| Minimap | terrain from the same map as the world (procedural fallback when there is no cache), entity dots, compass |
 | Interface | fixed 765x503, chat box, six sidebar tabs, skills, inventory |
 | Input | keyboard, click-to-walk, entity targeting, right-drag camera |
 | Login | typed credentials, RSA to the server's advertised modulus |
@@ -63,53 +64,43 @@ code is right and this file is stale.
 ### Relay
 
 TCP relay with session leases, token auth, tunnel quotas, per-direction byte
-accounting, half-close handling, idle and lifetime expiry.
+accounting, half-close handling, idle and lifetime expiry. It listens on its
+own port, but is not yet wired into the login path (see `docs/DEPLOYMENT.md`).
 
 ### Quality
 
-103 tests covering protocol, crypto, cache, game model and infrastructure.
+258 tests covering protocol, crypto, cache, game model and infrastructure
+(243 run standalone; 10 need `--cache` and 5 need `--live`).
 `tools/check-xp.ps1` verifies PE subsystem version, runtime declaration, P/Invoke
-allowlist and absence of post-4.0 APIs. `tools/check-standalone.ps1` verifies no
+allowlist and a heuristic grep for post-4.0 APIs and C# 6+ syntax.
+`tools/check-standalone.ps1` verifies no
 third-party packages and no development leftovers.
 
 ---
 
 ## Missing, in build order
 
-### 1. Collision and pathfinding вЂ” highest value
-
-**Why first:** everything that moves currently walks through walls, and a world
-where you can walk through a wall does not feel like a world.
-
-What exists: `Position`, `Direction`, a naive straight-line `WalkTo`.
-
-What is needed:
-
-* Load the landscape from cache store 3 (map index в†’ terrain + objects).
-* Build a per-region `CollisionMap`: blocked tiles, blocked directions,
-  object footprints by size.
-* Replace `WalkTo` with A* over the collision map, with the 317 rule that a
-  diagonal step requires both orthogonal neighbours to be free.
-* Server-side validation of every client step against the collision map.
-
-The client's `CollisionMap` port in `refs\Rs317.Library.Client\CollisionMap.cs`
-is a working reference for the data layout.
+Item 1 (collision, pathfinding and the cache landscape) is done and is described
+in the Done section above and in `docs/PORTING.md`. The numbering below is kept
+so cross-references still point at the right item.
 
 ### 2. Object interaction and spawns
 
-**Why second:** without objects there is no woodcutting, mining, fishing,
+**Why second:** without object actions there is no woodcutting, mining, fishing,
 firemaking, or anything else that makes the world interactive.
 
-What exists: the object action opcode is decoded and acknowledged.
+What exists: the landscape loader places objects from the map data, loads their
+definitions from the config archive (`loc.dat` / `loc.idx`), and applies their
+collision. The object action opcodes are decoded, but the handler only
+acknowledges them with "Nothing interesting happens."
 
 What is needed:
 
-* Parse `locs` from the map data into placed objects per region.
-* Object definitions from the config archive (`loc.dat` / `loc.idx`).
-* Send object spawn/despawn packets on region change.
 * Object action handlers: examine, and per-skill actions.
 * Skill actions: axe on tree, pickaxe on rock, net on fishing spot, tinderbox
   on logs. Each needs a timing loop, animation, XP award and respawn.
+* If regions are ever streamed instead of read from the cache (see
+  `docs/PORTING.md` §4.6): send object spawn/despawn packets on region change.
 
 ### 3. Full interface system
 
@@ -140,7 +131,7 @@ What is needed:
 What exists: nothing.
 
 What needs to happen: the cache carries MIDI and sound effects (store 4).
-MIDI playback on .NET 4.0 is possible via `winmm.dll` (`midiOutOpen` family) вЂ”
+MIDI playback on .NET 4.0 is possible via `winmm.dll` (`midiOutOpen` family) —
 that is a DllImport the XP check already allows. Sound effects need a WAV
 decoder and `waveOut`. Both are small and self-contained; both are optional
 polish.
@@ -176,7 +167,7 @@ What exists: a starter kit, a tiny item-combination table, and 60 NPCs spawned
 around the start point.
 
 What is needed: NPC spawn tables, shop stock, quest data, drop tables. All of it
-is data, none of it is engine work вЂ” which is exactly why the engine had to come
+is data, none of it is engine work — which is exactly why the engine had to come
 first.
 
 ---
@@ -185,11 +176,12 @@ first.
 
 * **Combat is melee only.** The formulas are authentic; the variety is not.
 * **NPC stats are derived from combat level.** The cache does not carry
-  hitpoints, attack or defence вЂ” those lived in the original server's spawn
+  hitpoints, attack or defence — those lived in the original server's spawn
   tables. `DefinitionLoader.ApplyDerivedNpcStats` invents plausible values.
-* **The world has no map.** Terrain is a deterministic hash, not landscape data.
-  The start point is the real Lumbridge coordinate and the NPCs are real
-  definitions, but the ground under them is procedural.
+* **The real landscape comes from the cache.** Terrain, objects and floor
+  definitions are loaded from cache store 4; the procedural heightfield is only
+  the fallback when there is no cache directory. The start point is the real
+  Lumbridge coordinate and the NPCs are real definitions.
 * **Accounts have no recovery.** Lose the password, lose the account. Adding
   email would mean SMTP, which means a dependency and a failure mode; the honest
   answer is that this is a hobby server and the operator can reset a hash by hand.
@@ -214,7 +206,7 @@ tools\package.ps1
 
 `build.cmd` is the normal entry point: it builds everything, stages a runnable
 instance into `bin\`, and runs the tests. The `bin\` folder is the development
-world вЂ” config, keys, accounts and characters live there and survive a rebuild.
+world — config, keys, accounts and characters live there and survive a rebuild.
 
 The test suite is the fastest way to know a change is safe: it covers the wire
 format, the crypto, the cache and the game model, and it runs in under two

@@ -22,18 +22,37 @@ server and the client, so an opcode cannot be changed on one side only.
 
 ## Threading
 
-There are exactly three kinds of thread:
+There are four kinds of thread:
 
 | Thread | Owns | Never touches |
 |---|---|---|
-| Tick loop | all world state | sockets |
+| Tick loop | all world state | blocking disk I/O |
 | Connection threads | one socket each | world state |
 | HTTP worker threads | one request each | world state |
+| Console thread | stdin | world state |
 
-World state has **one writer**. Connection and HTTP threads hand work to the tick
-loop through `World.Enqueue`, which is a `ConcurrentQueue<Action>` drained at the
-top of each tick with a per-tick budget. That is the entire concurrency model,
-and it is why nothing in the game logic needs a lock.
+World state has **one writer**, and it is enforced for every mutator, not just
+packets. Connection, HTTP and console threads hand work to the tick loop through
+`World.Enqueue`, which is a `ConcurrentQueue<Action>` drained at the top of each
+tick with a per-tick budget. Login (`AddPlayer`, clearing the view, setting
+RegionLoaded), logout (`RemovePlayer`), duplicate-login eviction, console commands
+and targeted actions all go through the tick. When a caller needs the result —
+login waiting to know whether it was accepted, a console command waiting for its
+output — it uses `World.RunOnTick`, which enqueues the action and waits on a
+`ManualResetEventSlim` with a timeout; the tick never waits on the caller.
+Calling `RunOnTick` while already on the tick thread runs inline to avoid
+self-deadlock.
+
+Blocking disk I/O stays off the tick. A closed session's player is detached on
+the tick and the save runs on the session thread; a close initiated from inside
+the tick (kick, duplicate login, malformed packet) hands the save to the thread
+pool. `GameSession.Close` is gated by `Interlocked.CompareExchange`, so concurrent
+tick-side and session-side closes cannot double-save or double-remove.
+
+Shutdown stops the listener and services, stops and joins the tick thread, then
+saves every player from `Store.SaveAll(World)` before disconnecting sessions.
+The console thread is joined too; if it is blocked in `Console.ReadLine` its
+commands are already tick-queued and refused once the tick has stopped.
 
 The only shared mutable structure outside the queue is the ground item table,
 which is guarded by a lock because the web layer reads it for statistics.
@@ -48,8 +67,15 @@ which is guarded by a lock because the web layer reads it for statistics.
 4. ground items: decay
 5. send player and NPC update packets
 
-A fault in any of those steps is caught and logged; the tick still completes.
-Only a fault that repeats does the supervisor give up.
+Fault isolation is per phase and per entity: each phase has its own try/catch,
+and each player and NPC is ticked inside its own try/catch, so one broken player
+or NPC cannot skip the rest of the tick or the outgoing updates. Only a fault
+that repeats does the supervisor give up.
+
+Each player's movement and pathfinding uses its own lazy 104x104 collision
+window, so another player moving far away cannot invalidate an in-flight walk.
+The shared `World.Collision`/`Paths` window remains for explicit rebuilds, tests
+and NPC movement validation.
 
 ## Update protocol
 
@@ -94,12 +120,27 @@ foe, what they are wearing.
 
 ## Persistence
 
-One INI file per account and one per character, written atomically: temporary
-file, then rename. A power cut during a save leaves the previous good file
-intact. Passwords are PBKDF2-HMAC-SHA256 with a per-account salt.
+One INI file per account and one per character, written atomically: the complete
+temporary file is written and its `Save()` result checked, then `File.Replace`
+swaps it in. A failed save or a power cut leaves the previous good file intact;
+the temporary file is removed on failure and the old file is never deleted first.
 
-A database would be better at ten thousand accounts and considerably worse at
-ten, and this project is one world on one machine.
+An existing file that cannot be read is distinguished from a missing one. Login
+refuses an unreadable account or character rather than loading empty defaults
+that the next logout would persist over the real character. Character names map
+to file names injectively — letters, digits and `_` stay as they are, other
+characters are escaped as `~` plus their hex digits — so "dart power",
+"dart-power" and "dart_power" no longer collide on one file.
+
+Persisted character fields: position (x, y, plane), appearance (gender, head icon,
+twelve parts), movement (run flag, energy), all skill experience, current
+hitpoints, and the inventory, equipment and bank containers. Everything else is
+session state. A saved character logs in at its saved position and current
+hitpoints; only a genuinely new character starts at the configured start point.
+
+Passwords are PBKDF2-HMAC-SHA256 with a per-account salt. A database would be
+better at ten thousand accounts and considerably worse at ten, and this project
+is one world on one machine.
 
 ## Fault tolerance
 

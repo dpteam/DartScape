@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Text;
 
 namespace DartScape.Core.Protocol
@@ -13,7 +13,7 @@ namespace DartScape.Core.Protocol
     /// there is exactly one implementation of "write a smart int" to keep in sync.
     /// </para>
     /// <para>
-    /// It is deliberately not thread-safe вЂ” a buffer belongs to one connection and is
+    /// It is deliberately not thread-safe — a buffer belongs to one connection and is
     /// touched by one thread at a time. Sharing one across threads is a bug, and
     /// paying for a lock on every <c>WriteByte</c> in the hottest code path in the
     /// server would be silly.
@@ -124,7 +124,7 @@ namespace DartScape.Core.Protocol
             return this;
         }
 
-        /// <summary>Writes the low byte without the 0xFF mask вЂ” same as <see cref="WriteByte"/>.</summary>
+        /// <summary>Writes the low byte without the 0xFF mask — same as <see cref="WriteByte"/>.</summary>
         /// <summary>
         /// Writes <c>value + 128</c>, the 317 "byte A" (add) form.
         /// </summary>

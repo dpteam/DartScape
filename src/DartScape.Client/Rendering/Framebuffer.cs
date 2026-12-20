@@ -22,13 +22,23 @@ namespace DartScape.Client.Rendering
     /// measured far faster than per-pixel <c>SetPixel</c> calls or drawing into a
     /// <c>Graphics</c> per primitive.
     /// </para>
+    /// <para>
+    /// Every primitive writes an opaque (<c>0xFF</c>) pixel: a translucent colour is blended
+    /// over what is already in the buffer. The alternative — storing straight alpha and
+    /// premultiplying on present — is what the code used to do implicitly, and it was wrong:
+    /// the bitmap is <see cref="PixelFormat.Format32bppPArgb"/> (premultiplied), so writing
+    /// straight translucent values produced dark halos and black shadows wherever the pixel
+    /// was composited. Blending on write keeps the buffer opaque, makes PArgb and ARGB agree,
+    /// and leaves the fully-opaque path as a plain array store.
+    /// </para>
     /// </remarks>
     public sealed class Framebuffer : IDisposable
     {
         private readonly int[] _pixels;
         private readonly Bitmap _bitmap;
-        private readonly BitmapData _data;
-        private readonly IntPtr _scan0;
+        private BitmapData _data;
+        private IntPtr _scan0;
+        private bool _locked;
         private bool _disposed;
 
         public Framebuffer(int width, int height)
@@ -40,10 +50,36 @@ namespace DartScape.Client.Rendering
             _pixels = new int[width * height];
 
             _bitmap = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
-            _data = _bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-            _scan0 = _data.Scan0;
+            LockBitmap();
 
             ResetClip();
+        }
+
+        /// <summary>
+        /// Locks the bitmap and refreshes both the descriptor and its scan pointer.
+        /// </summary>
+        /// <remarks>
+        /// The pointer has to be taken from the lock that is actually current. Re-locking and
+        /// discarding the returned <see cref="BitmapData"/> left <see cref="_scan0"/> pointing
+        /// at the first lock; on Windows the address usually happens to stay put, but on
+        /// Mono/libgdiplus it can move, turning every later frame into a write to freed
+        /// memory. The bitmap is also unlocked before drawing/saving and re-locked afterwards,
+        /// so it is never left locked across frames.
+        /// </remarks>
+        private void LockBitmap()
+        {
+            _data = _bitmap.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            _scan0 = _data.Scan0;
+            _locked = true;
+        }
+
+        private void UnlockBitmap()
+        {
+            if (!_locked) return;
+            _locked = false;
+            try { _bitmap.UnlockBits(_data); } catch (Exception) { }
+            _data = null;
+            _scan0 = IntPtr.Zero;
         }
 
         public int Width { get; private set; }
@@ -57,9 +93,6 @@ namespace DartScape.Client.Rendering
         private int _clipY;
         private int _clipRight;
         private int _clipBottom;
-
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory", SetLastError = false)]
-        private static extern unsafe void CopyMemory(void* destination, void* source, long length);
 
         /// <summary>Restricts drawing to a rectangle. Values are clamped to the buffer.</summary>
         public void SetClip(int x, int y, int width, int height)
@@ -88,8 +121,40 @@ namespace DartScape.Client.Rendering
             int to = Math.Min(x1, _clipRight);
             if (to <= from) return;
 
-            int row = y * Width;
-            for (int x = from; x < to; x++) _pixels[row + x] = argb;
+            FillRow(y * Width, from, to, argb);
+        }
+
+        /// <summary>
+        /// Writes an already-clipped horizontal run. Blends translucent colours; keeps the
+        /// opaque case a bare store because it is the terrain hot path.
+        /// </summary>
+        private void FillRow(int row, int from, int to, int argb)
+        {
+            int alpha = (argb >> 24) & 0xFF;
+            if (alpha == 0) return;
+
+            if (alpha == 255)
+            {
+                for (int x = from; x < to; x++) _pixels[row + x] = argb;
+                return;
+            }
+
+            // The destination is always opaque (see the class remarks), so a straight
+            // source-over blend with an opaque result is all that is needed.
+            int inverse = 255 - alpha;
+            int sr = ((argb >> 16) & 0xFF) * alpha;
+            int sg = ((argb >> 8) & 0xFF) * alpha;
+            int sb = (argb & 0xFF) * alpha;
+
+            for (int x = from; x < to; x++)
+            {
+                int index = row + x;
+                int dst = _pixels[index];
+                int r = (sr + ((dst >> 16) & 0xFF) * inverse) / 255;
+                int g = (sg + ((dst >> 8) & 0xFF) * inverse) / 255;
+                int b = (sb + (dst & 0xFF) * inverse) / 255;
+                _pixels[index] = unchecked((int)0xFF000000) | (r << 16) | (g << 8) | b;
+            }
         }
 
         /// <summary>
@@ -206,7 +271,13 @@ namespace DartScape.Client.Rendering
         /// <summary>Fills the whole buffer.</summary>
         public void Clear(int argb)
         {
-            for (int i = 0; i < _pixels.Length; i++) _pixels[i] = argb;
+            if (((argb >> 24) & 0xFF) == 255)
+            {
+                for (int i = 0; i < _pixels.Length; i++) _pixels[i] = argb;
+                return;
+            }
+
+            for (int y = 0; y < Height; y++) FillRow(y * Width, 0, Width, argb);
         }
 
         /// <summary>Fills a rectangle, clipped to the buffer and the current clip.</summary>
@@ -220,8 +291,7 @@ namespace DartScape.Client.Rendering
 
             for (int py = y0; py < y1; py++)
             {
-                int row = py * Width;
-                for (int px = x0; px < x1; px++) _pixels[row + px] = argb;
+                FillRow(py * Width, x0, x1, argb);
             }
         }
 
@@ -250,8 +320,7 @@ namespace DartScape.Client.Rendering
                 int x1 = Math.Min(_clipRight - 1, cx + span);
                 if (x1 < x0) continue;
 
-                int row = y * Width;
-                for (int x = x0; x <= x1; x++) _pixels[row + x] = argb;
+                FillRow(y * Width, x0, x1 + 1, argb);
             }
         }
 
@@ -392,31 +461,50 @@ namespace DartScape.Client.Rendering
             }
         }
 
+        /// <summary>
+        /// Copies the managed pixels into the locked bitmap.
+        /// </summary>
+        /// <remarks>
+        /// Managed copy rather than a kernel32 <c>RtlMoveMemory</c> P/Invoke: that import is
+        /// Windows-only, so the client could not even start under Mono/libgdiplus. It also
+        /// declared the length as 64-bit <c>long</c> while <c>SIZE_T</c> is 32-bit on x86,
+        /// misaligning the stack after every call. The bitmap is 32bpp, which is the same
+        /// 4-byte little-endian layout as the int[].
+        /// </remarks>
+        private void CopyToBitmap()
+        {
+            if (!_locked) LockBitmap();
+
+            int rowBytes = Width * 4;
+            if (_data.Stride == rowBytes)
+            {
+                Marshal.Copy(_pixels, 0, _scan0, _pixels.Length);
+                return;
+            }
+
+            // LockBits can pad rows to a stride; copy a row at a time in that case.
+            for (int y = 0; y < Height; y++)
+            {
+                Marshal.Copy(_pixels, y * Width,
+                    new IntPtr(_scan0.ToInt64() + (long)y * _data.Stride), Width);
+            }
+        }
+
         /// <summary>Copies the framebuffer into the bitmap and draws it to the target.</summary>
         public void Present(Graphics graphics, int destinationWidth, int destinationHeight)
         {
             if (graphics == null || _disposed) return;
 
-            unsafe
-            {
-                fixed (int* source = _pixels)
-                {
-                    // The bitmap is Format32bppPArgb, which is byte-identical to our int[]
-                    // on little-endian hardware, so this is one straight copy. .NET 4.0 has
-                    // no Buffer.MemoryCopy, so the copy goes through Marshal.
-                    long bytes = (long)Width * Height * 4;
-                    CopyMemory((void*)_scan0, source, bytes);
-                }
-            }
-
-            _bitmap.UnlockBits(_data);
+            CopyToBitmap();
+            UnlockBitmap();
 
             graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
             graphics.PixelOffsetMode = PixelOffsetMode.Half;
             graphics.DrawImage(_bitmap, new Rectangle(0, 0, destinationWidth, destinationHeight));
 
-            // Re-lock for the next frame.
-            _bitmap.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            // Re-lock for the next frame through the helper so _data and _scan0 are updated
+            // together; discarding the returned BitmapData was the native-use bug.
+            if (!_disposed) LockBitmap();
         }
 
         /// <summary>Writes the framebuffer to a PNG, for the offline render mode and CI.</summary>
@@ -424,18 +512,10 @@ namespace DartScape.Client.Rendering
         {
             if (_disposed) return;
 
-            unsafe
-            {
-                fixed (int* source = _pixels)
-                {
-                    long bytes = (long)Width * Height * 4;
-                    CopyMemory((void*)_scan0, source, bytes);
-                }
-            }
-
-            _bitmap.UnlockBits(_data);
+            CopyToBitmap();
+            UnlockBitmap();
             _bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png);
-            _bitmap.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            if (!_disposed) LockBitmap();
         }
 
         public void Dispose()
@@ -443,7 +523,7 @@ namespace DartScape.Client.Rendering
             if (_disposed) return;
             _disposed = true;
 
-            try { _bitmap.UnlockBits(_data); } catch (Exception) { }
+            UnlockBitmap();
             _bitmap.Dispose();
         }
     }

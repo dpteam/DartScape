@@ -92,6 +92,10 @@ namespace DartScape.Server.Net
             }
 
             // --- decide whether the list can be patched or must be rebuilt ----
+            // The client mirrors this list by truncating to the count written below and then
+            // appending the "new" entries. Clearing the list and re-sending every visible
+            // entity as new is therefore a complete resync: the client drops its old list
+            // (including the middle entry) and rebuilds it from the new entries.
             bool needResync = false;
             for (int i = 0; i < local.Count; i++)
             {
@@ -140,8 +144,12 @@ namespace DartScape.Server.Net
                 buffer.WriteBits(1, 1);                       // clear waypoint queue
                 buffer.WriteBits(1, selfNeedsBlock ? 1 : 0);
                 if (selfNeedsBlock) observed.Add(player.Index);
-                buffer.WriteBits(7, player.Position.Y);
-                buffer.WriteBits(7, player.Position.X);
+
+                // Full world coordinates need 14 bits each. Seven bits only hold 0..127,
+                // so the old encoding truncated x and y to x&127 / y&127 and dropped the
+                // player into the top-left corner of the map on every respawn/correction.
+                buffer.WriteBits(14, player.Position.Y);
+                buffer.WriteBits(14, player.Position.X);
             }
             else if (player.StepsThisTick >= 2)
             {
@@ -337,9 +345,15 @@ namespace DartScape.Server.Net
         }
 
         /// <summary>
-        /// Serialises the appearance block: gender, head icon, twelve equipment visuals
-        /// and five colours.
+        /// Serialises the appearance block: gender, skull, head icon, twelve equipment
+        /// visuals, five colours, seven body parts and the combat level.
         /// </summary>
+        /// <remarks>
+        /// The layout is exact and must match <c>PacketDecoder.ApplyAppearance</c>. An extra
+        /// short between the body parts and the combat level shifts the tail, which is how
+        /// the client came to read the equipped weapon id as the combat level. The weapon is
+        /// already one of the twelve equipment visuals, so it is not sent twice.
+        /// </remarks>
         private static byte[] BuildAppearance(Player player)
         {
             var buffer = new PacketBuffer(64);
@@ -367,12 +381,9 @@ namespace DartScape.Server.Net
                 buffer.WriteShort(player.Appearance[i]);
             }
 
-            // Weapon model, taken from the equipped weapon.
-            ItemStack weapon = player.Equipment[3];
-            buffer.WriteShort(weapon.IsEmpty ? 0 : weapon.Id + 1);
-
             // Combat level, so other clients can render "Name (42)" without having to
             // recompute it from a skill block they never receive for other players.
+            // It is the last short in the block; nothing may be written after it.
             buffer.WriteShort(player.CombatLevel);
 
             return buffer.ToArray();
@@ -398,6 +409,9 @@ namespace DartScape.Server.Net
                 visible.Add(i);
             }
 
+            // As with players, the client truncates its list to the count written below and
+            // appends the new entries, so clearing and re-sending every visible NPC resyncs
+            // both sides after a middle entry leaves the view.
             bool needResync = false;
             for (int i = 0; i < local.Count; i++)
             {

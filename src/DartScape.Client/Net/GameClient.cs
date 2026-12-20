@@ -24,16 +24,23 @@ namespace DartScape.Client.Net
     }
 
     /// <summary>
-    /// The client's connection: login handshake, then a packet loop that mutates the
-    /// local world model.
+    /// The client's connection: login handshake, then a packet loop that frames inbound
+    /// packets for the UI thread to decode.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The socket is read on a background thread and every decoded packet is applied
-    /// immediately to <see cref="World"/>. The renderer reads that model from the UI
-    /// thread; because the model is a plain object graph and the reader only ever appends
-    /// or replaces whole entries, a torn read costs at most one frame of a stale position,
-    /// never a crash.
+    /// The socket is read on a background thread, but the reader thread does nothing except
+    /// frame: it reads <c>[opcode][length][payload]</c> into a queue and never touches
+    /// <see cref="ClientWorld"/>. The UI thread drains the queue through <see cref="Pump"/>
+    /// once per frame, before advancing and rendering. Mutating the world (and its plain
+    /// <c>List&lt;T&gt;</c> collections) from the reader while the renderer walked the same
+    /// lists caused <c>ArgumentOutOfRangeException</c> crashes whenever a list changed between
+    /// a <c>Count</c> check and an index.
+    /// </para>
+    /// <para>
+    /// The reader thread and the login worker both write <see cref="State"/> and
+    /// <see cref="LastError"/> while the UI reads them, so those two properties are backed
+    /// by volatile fields; a stale read would otherwise keep the UI on the previous state.
     /// </para>
     /// <para>
     /// Outbound packets go through a lock. They are small and infrequent enough that a
@@ -45,16 +52,46 @@ namespace DartScape.Client.Net
         /// <summary>Size of the RSA login block: 128 bytes for a 1024-bit key.</summary>
         public const int LoginBlockSize = 128;
 
+        /// <summary>Upper bound of packets decoded per <see cref="Pump"/> call.</summary>
+        /// <remarks>
+        /// A burst (for example the initial sync after login) must not stall a frame; any
+        /// remainder stays queued for the next tick.
+        /// </remarks>
+        public const int MaxPacketsPerPump = 64;
+
+        private const int MaxPayload = 8192;
+
         private readonly ClientConfig _config;
         private readonly ClientWorld _world;
 
         private TcpClient _socket;
         private NetworkStream _stream;
         private Thread _reader;
-        private IsaacRandom _inboundIsaac;
         private IsaacRandom _outboundIsaac;
         private readonly object _writeLock = new object();
         private volatile bool _closed;
+
+        // Incremented on every connect attempt and on disconnect; a worker or reader from an
+        // older generation must not overwrite the state of the current one.
+        private int _generation;
+
+        private volatile ConnectionState _state = ConnectionState.Disconnected;
+        private volatile string _lastError;
+
+        /// <summary>One framed packet waiting for the UI thread to decode it.</summary>
+        private struct IncomingFrame
+        {
+            public int Opcode;
+            public byte[] Payload;
+        }
+
+        private readonly Queue<IncomingFrame> _incoming = new Queue<IncomingFrame>();
+        private readonly object _incomingLock = new object();
+        private bool _decoderResetPending;
+        private bool _worldResetPending;
+        private bool _welcomePending;
+        private int _pendingPrivilege;
+        private int _pendingFlagged;
 
         /// <summary>
         /// The client's own collision map and pathfinder.
@@ -118,21 +155,32 @@ namespace DartScape.Client.Net
         }
 
         /// <summary>Current connection state.</summary>
-        public ConnectionState State { get; private set; }
+        public ConnectionState State
+        {
+            get { return _state; }
+        }
 
         /// <summary>Human readable reason for the last failure.</summary>
-        public string LastError { get; private set; }
+        public string LastError
+        {
+            get { return _lastError; }
+        }
 
-        /// <summary>Raised when the state changes, on the reader thread.</summary>
+        /// <summary>Raised when the state changes, on the thread that changed it.</summary>
         public event Action<ConnectionState> StateChanged;
 
         /// <summary>Round-trip time to the server in milliseconds, or -1.</summary>
         public int PingMs = -1;
 
+        private bool IsCurrent(int generation)
+        {
+            return Thread.VolatileRead(ref _generation) == generation;
+        }
+
         private void SetState(ConnectionState state, string error = null)
         {
-            State = state;
-            if (error != null) LastError = error;
+            _state = state;
+            if (error != null) _lastError = error;
 
             Action<ConnectionState> handler = StateChanged;
             if (handler != null)
@@ -141,14 +189,42 @@ namespace DartScape.Client.Net
             }
         }
 
+        /// <summary>
+        /// Sets the state only if this attempt is still the active connection.
+        /// </summary>
+        /// <remarks>
+        /// A reader or login worker from a previous attempt exits late and would otherwise
+        /// overwrite the state of a reconnect with "Disconnected" or "Failed".
+        /// </remarks>
+        private void SetStateIfCurrent(int generation, ConnectionState state, string error = null)
+        {
+            if (!IsCurrent(generation)) return;
+            SetState(state, error);
+        }
+
         /// <summary>Connects and logs in on a background thread.</summary>
         public void Connect(string host, int port, string name, string password)
         {
-            if (State == ConnectionState.Connecting || State == ConnectionState.LoggingIn) return;
+            ConnectionState current = _state;
+            if (current == ConnectionState.Connecting || current == ConnectionState.LoggingIn) return;
 
-            SetState(ConnectionState.Connecting);
+            // A new attempt must start with a clean closed flag; it was previously never
+            // reset, so after any disconnect every later attempt showed Connected and then
+            // Disconnected in the same tick because both send and read saw _closed == true.
+            int generation = Interlocked.Increment(ref _generation);
+            _closed = false;
+            _lastError = null;
 
-            var thread = new Thread(() => ConnectWorker(host, port, name, password))
+            RequestSessionReset();
+
+            lock (_writeLock)
+            {
+                _outboundIsaac = null;
+            }
+
+            SetState(ConnectionState.Connecting, null);
+
+            var thread = new Thread(() => ConnectWorker(generation, host, port, name, password))
             {
                 IsBackground = true,
                 Name = "DartScape.Login"
@@ -156,82 +232,196 @@ namespace DartScape.Client.Net
             thread.Start();
         }
 
-        private void ConnectWorker(string host, int port, string name, string password)
+        private void ConnectWorker(int generation, string host, int port, string name, string password)
         {
+            TcpClient socket = null;
+            NetworkStream stream = null;
+
             try
             {
-                _socket = new TcpClient();
-                _socket.NoDelay = true;
+                socket = new TcpClient();
+                socket.NoDelay = true;
 
-                IAsyncResult result = _socket.BeginConnect(host, port, null, null);
+                IAsyncResult result = socket.BeginConnect(host, port, null, null);
                 if (!result.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(8)))
                 {
-                    SetState(ConnectionState.Failed, "Connection timed out.");
+                    // Close the socket to abort the pending connect. Returning without this
+                    // left the socket (and its async connect) dangling until GC finalised it.
+                    try { socket.Close(); } catch (Exception) { }
+                    SetStateIfCurrent(generation, ConnectionState.Failed, "Connection timed out.");
                     return;
                 }
-                _socket.EndConnect(result);
+                socket.EndConnect(result);
 
-                _stream = _socket.GetStream();
-                _stream.ReadTimeout = 15000;
-                _stream.WriteTimeout = 15000;
+                stream = socket.GetStream();
+                stream.ReadTimeout = 15000;
+                stream.WriteTimeout = 15000;
 
-                SetState(ConnectionState.LoggingIn);
-
-                if (!Handshake(name, password))
+                // Publish before the handshake so Disconnect can abort a slow login.
+                lock (_writeLock)
                 {
+                    if (!IsCurrent(generation) || _closed)
+                    {
+                        CloseTransport(socket, stream);
+                        return;
+                    }
+
+                    _socket = socket;
+                    _stream = stream;
+                }
+
+                SetStateIfCurrent(generation, ConnectionState.LoggingIn, null);
+
+                IsaacRandom inbound;
+                IsaacRandom outbound;
+                if (!Handshake(generation, stream, name, password, out inbound, out outbound))
+                {
+                    // Handshake failure paths all return false; the transport and its TCP
+                    // handle must be released here or every failed attempt leaks one.
+                    CloseTransport(socket, stream);
                     return;
+                }
+
+                if (!IsCurrent(generation) || _closed)
+                {
+                    CloseTransport(socket, stream);
+                    return;
+                }
+
+                lock (_writeLock)
+                {
+                    _outboundIsaac = outbound;
                 }
 
                 // Blocking reads from here on. NetworkStream rejects 0: its setter only
                 // accepts Timeout.Infinite (-1) or a positive value, and 0 throws
                 // ArgumentOutOfRangeException, which is exactly the failure this used to
                 // produce the instant login succeeded.
-                _stream.ReadTimeout = Timeout.Infinite;
-                SetState(ConnectionState.Connected);
+                stream.ReadTimeout = Timeout.Infinite;
+                SetStateIfCurrent(generation, ConnectionState.Connected, null);
 
-                _reader = new Thread(ReadLoop) { IsBackground = true, Name = "DartScape.Reader" };
+                _reader = new Thread(() => ReadLoop(generation, socket, stream, inbound))
+                {
+                    IsBackground = true,
+                    Name = "DartScape.Reader"
+                };
                 _reader.Start();
             }
             catch (SocketException ex)
             {
-                SetState(ConnectionState.Failed, "Cannot reach " + host + ":" + port + " (" + ex.SocketErrorCode + ").");
+                CloseTransport(socket, stream);
+                SetStateIfCurrent(generation, ConnectionState.Failed,
+                    "Cannot reach " + host + ":" + port + " (" + ex.SocketErrorCode + ").");
             }
             catch (IOException ex)
             {
-                SetState(ConnectionState.Failed, ex.Message);
+                CloseTransport(socket, stream);
+                SetStateIfCurrent(generation, ConnectionState.Failed, ex.Message);
             }
             catch (Exception ex)
             {
-                Log.Exception("Client", ex, "Login failed");
-                SetState(ConnectionState.Failed, ex.Message);
+                CloseTransport(socket, stream);
+                if (IsCurrent(generation)) Log.Exception("Client", ex, "Login failed");
+                SetStateIfCurrent(generation, ConnectionState.Failed, ex.Message);
+            }
+        }
+
+        // -- transport lifetime -----------------------------------------------
+
+        /// <summary>
+        /// Closes one transport and clears the fields only if they still refer to it.
+        /// </summary>
+        /// <remarks>
+        /// Every exit path (timeout, handshake failure, exception, reader exit) goes through
+        /// here. Previously only <see cref="Disconnect"/> closed the socket, so attempts that
+        /// failed during connect or login leaked a TCP handle and a retry overwrote the field
+        /// that held it.
+        /// </remarks>
+        private void CloseTransport(TcpClient socket, NetworkStream stream)
+        {
+            try { if (stream != null) stream.Dispose(); } catch (Exception) { }
+            try { if (socket != null) socket.Close(); } catch (Exception) { }
+
+            lock (_writeLock)
+            {
+                if (ReferenceEquals(_stream, stream)) _stream = null;
+                if (ReferenceEquals(_socket, socket)) _socket = null;
+            }
+        }
+
+        /// <summary>Closes whatever transport is currently published.</summary>
+        private void CloseCurrentTransport()
+        {
+            TcpClient socket;
+            NetworkStream stream;
+
+            lock (_writeLock)
+            {
+                socket = _socket;
+                stream = _stream;
+                _socket = null;
+                _stream = null;
+            }
+
+            try { if (stream != null) stream.Dispose(); } catch (Exception) { }
+            try { if (socket != null) socket.Close(); } catch (Exception) { }
+        }
+
+        /// <summary>
+        /// Clears queued frames and asks the next <see cref="Pump"/> to reset the decoder and
+        /// world on the UI thread.
+        /// </summary>
+        /// <remarks>
+        /// The reset is deferred to <see cref="Pump"/> rather than performed on the reader
+        /// thread because <see cref="ClientWorld"/> must only be mutated on the thread that
+        /// renders it. Clearing the queue at the same time drops any stale frames from the
+        /// session that just ended.
+        /// </remarks>
+        private void RequestSessionReset()
+        {
+            lock (_incomingLock)
+            {
+                _incoming.Clear();
+                _decoderResetPending = true;
+                _worldResetPending = true;
+                _welcomePending = false;
             }
         }
 
         // -- handshake --------------------------------------------------------
 
-        private bool Handshake(string name, string password)
+        private bool Handshake(int generation, NetworkStream stream, string name, string password,
+            out IsaacRandom inbound, out IsaacRandom outbound)
         {
+            inbound = null;
+            outbound = null;
+
             // Step 1: preamble.
             var preamble = new byte[2];
             preamble[0] = 14;
             preamble[1] = (byte)(NameHash(name) >> 16 & 31);
-            _stream.Write(preamble, 0, 2);
-            _stream.Flush();
+            stream.Write(preamble, 0, 2);
+            stream.Flush();
 
             // Step 2: seed + status + public modulus.
             var header = new byte[9];
-            if (!ReadExact(header, 9)) { SetState(ConnectionState.Failed, "Server closed the connection."); return false; }
+            if (!ReadExact(stream, header, 9))
+            {
+                SetStateIfCurrent(generation, ConnectionState.Failed, "Server closed the connection.");
+                return false;
+            }
 
             if (header[8] != 0)
             {
-                SetState(ConnectionState.Failed, "Server is not accepting logins (" + header[8] + ").");
+                SetStateIfCurrent(generation, ConnectionState.Failed,
+                    "Server is not accepting logins (" + header[8] + ").");
                 return false;
             }
 
             var modulusBytes = new byte[128];
-            if (!ReadExact(modulusBytes, modulusBytes.Length))
+            if (!ReadExact(stream, modulusBytes, modulusBytes.Length))
             {
-                SetState(ConnectionState.Failed, "Server sent a truncated key.");
+                SetStateIfCurrent(generation, ConnectionState.Failed, "Server sent a truncated key.");
                 return false;
             }
 
@@ -272,47 +462,53 @@ namespace DartScape.Client.Net
             var key = new RsaKeyPair(modulus, new System.Numerics.BigInteger(65537), System.Numerics.BigInteger.Zero);
             byte[] cipher = key.EncryptBlock(padded, 0);
 
-            _stream.Write(cipher, 0, cipher.Length);
-            _stream.Flush();
+            stream.Write(cipher, 0, cipher.Length);
+            stream.Flush();
 
             // Step 5: ISAAC streams.
-            LoginServiceCompat(seed);
+            LoginServiceCompat(seed, out inbound, out outbound);
 
             // Step 6: status.
-            int status = _stream.ReadByte();
+            int status = stream.ReadByte();
             if (status < 0)
             {
-                SetState(ConnectionState.Failed, "Server closed the connection during login.");
+                SetStateIfCurrent(generation, ConnectionState.Failed,
+                    "Server closed the connection during login.");
                 return false;
             }
 
             if (status != 2)
             {
-                SetState(ConnectionState.Failed, DescribeLoginFailure(status));
+                SetStateIfCurrent(generation, ConnectionState.Failed, DescribeLoginFailure(status));
                 return false;
             }
 
-            int privilege = _stream.ReadByte();
-            int flagged = _stream.ReadByte();
+            int privilege = stream.ReadByte();
+            int flagged = stream.ReadByte();
 
-            _world.MyPrivilege = privilege < 0 ? 0 : privilege;
-            _world.AddChatMessage(flagged == 1
-                ? "You have unread messages in your message centre."
-                : "Welcome to DartScape.");
+            // The login worker is not the UI thread, so it must not touch ClientWorld. The
+            // privilege and welcome line are parked here and applied by Pump on the UI thread
+            // together with the reset, before any queued update packet is decoded.
+            lock (_incomingLock)
+            {
+                _pendingPrivilege = privilege < 0 ? 0 : privilege;
+                _pendingFlagged = flagged;
+                _welcomePending = true;
+            }
 
             return true;
         }
 
         /// <summary>Builds the ISAAC pair exactly as the server does.</summary>
-        private void LoginServiceCompat(int[] seed)
+        private static void LoginServiceCompat(int[] seed, out IsaacRandom inbound, out IsaacRandom outbound)
         {
             var clientSeed = new int[4];
             Array.Copy(seed, clientSeed, 4);
-            _outboundIsaac = new IsaacRandom(clientSeed);      // client -> server
+            outbound = new IsaacRandom(clientSeed);            // client -> server
 
             var serverSeed = new int[4];
             for (int i = 0; i < 4; i++) serverSeed[i] = unchecked(seed[i] + 50);
-            _inboundIsaac = new IsaacRandom(serverSeed);       // server -> client
+            inbound = new IsaacRandom(serverSeed);             // server -> client
         }
 
         private static string DescribeLoginFailure(int status)
@@ -342,48 +538,71 @@ namespace DartScape.Client.Net
 
         // -- packet loop ------------------------------------------------------
 
-        private void ReadLoop()
+        private void ReadLoop(int generation, TcpClient socket, NetworkStream stream, IsaacRandom inboundIsaac)
         {
             var header = new byte[3];
-            var payload = new byte[8192];
+            var payload = new byte[MaxPayload];
 
             try
             {
-                while (!_closed)
+                while (!_closed && IsCurrent(generation))
                 {
-                    if (!ReadExact(header, 3)) break;
+                    if (!ReadExact(stream, header, 3)) break;
 
-                    int opcode = (header[0] ^ _inboundIsaac.NextInt()) & 0xFF;
+                    int opcode = (header[0] ^ inboundIsaac.NextInt()) & 0xFF;
                     int length = (header[1] << 8) | header[2];
 
                     if (length < 0 || length > payload.Length) break;
-                    if (length > 0 && !ReadExact(payload, length)) break;
+                    if (length > 0 && !ReadExact(stream, payload, length)) break;
 
-                    var buffer = new PacketBuffer(payload, 0, length);
-                    PacketDecoder.Handle(_world, opcode, buffer);
+                    // Copy out of the shared read buffer: the queue owns the frame until the
+                    // UI thread decodes it. This thread never touches ClientWorld.
+                    var body = new byte[length];
+                    if (length > 0) Buffer.BlockCopy(payload, 0, body, 0, length);
+
+                    lock (_incomingLock)
+                    {
+                        _incoming.Enqueue(new IncomingFrame { Opcode = opcode, Payload = body });
+                    }
                 }
             }
             catch (IOException)
             {
                 // Normal when the server closes the socket.
             }
+            catch (ObjectDisposedException)
+            {
+                // Disconnect() closed the stream under the blocking read. That is a
+                // deliberate disconnect, not a read failure, and must not be logged as one.
+            }
             catch (Exception ex)
             {
-                Log.Exception("Client", ex, "Read loop failed");
+                // A failure after the connection was deliberately replaced/closed is also
+                // just the disconnect draining; only report errors on the active session.
+                if (IsCurrent(generation) && !_closed)
+                {
+                    Log.Exception("Client", ex, "Read loop failed");
+                }
             }
             finally
             {
-                _closed = true;
-                SetState(ConnectionState.Disconnected, "Connection closed.");
+                CloseTransport(socket, stream);
+
+                if (IsCurrent(generation))
+                {
+                    _closed = true;
+                    RequestSessionReset();
+                    SetState(ConnectionState.Disconnected, "Connection closed.");
+                }
             }
         }
 
-        private bool ReadExact(byte[] buffer, int count)
+        private static bool ReadExact(NetworkStream stream, byte[] buffer, int count)
         {
             int offset = 0;
             while (offset < count)
             {
-                int read = _stream.Read(buffer, offset, count - offset);
+                int read = stream.Read(buffer, offset, count - offset);
                 if (read <= 0) return false;
                 offset += read;
             }
@@ -395,29 +614,51 @@ namespace DartScape.Client.Net
         /// <summary>Sends one packet. Safe from any thread.</summary>
         public void Send(int opcode, Action<PacketBuffer> writer)
         {
-            if (_closed || _stream == null) return;
+            if (_closed) return;
 
             var payload = new PacketBuffer(128);
             if (writer != null) writer(payload);
             byte[] body = payload.ToArray();
 
+            if (body.Length > 0xFFFF) return;
+
             var frame = new byte[3 + body.Length];
-            frame[0] = (byte)(opcode ^ _outboundIsaac.NextInt());
             frame[1] = (byte)(body.Length >> 8);
             frame[2] = (byte)body.Length;
             Buffer.BlockCopy(body, 0, frame, 3, body.Length);
 
+            bool failed = false;
+
             lock (_writeLock)
             {
+                NetworkStream stream = _stream;
+                if (_closed || stream == null || _outboundIsaac == null) return;
+
+                // The ISAAC word and the bytes it encodes must be produced under the same
+                // lock. Calling NextInt outside it let two senders consume the keystream in
+                // the opposite order to their writes, scrambling every opcode after that.
+                frame[0] = (byte)(opcode ^ _outboundIsaac.NextInt());
+
                 try
                 {
-                    _stream.Write(frame, 0, frame.Length);
+                    stream.Write(frame, 0, frame.Length);
                 }
                 catch (IOException)
                 {
+                    // Normal disconnect path; also close so the reader's blocking read unblocks.
                     _closed = true;
+                    failed = true;
+                }
+                catch (ObjectDisposedException)
+                {
+                    // A concurrent Disconnect() disposed the stream. Handle it as a normal
+                    // disconnect instead of letting it escape to Application.ThreadException.
+                    _closed = true;
+                    failed = true;
                 }
             }
+
+            if (failed) CloseCurrentTransport();
         }
 
         /// <summary>
@@ -436,20 +677,19 @@ namespace DartScape.Client.Net
         ///   [opcode][len = 2n + 3][x: LEShortA][(dx,dy) pairs][y: LEShort][run: byte]
         /// </code>
         /// <para>
-        /// The anchor is the <em>first</em> step, closest to the player, and every delta is
-        /// relative to that anchor, not to the previous waypoint. Coordinates are world
-        /// coordinates, so the anchor carries the full position and the deltas are small signed
-        /// bytes. At most 25 waypoints fit.
+        /// The wire carries corner waypoints, not every tile: the reference collapses its path
+        /// to the tiles where the direction changes and caps that list at 25. The anchor is the
+        /// first collapsed waypoint (the first corner nearest the player, or the destination
+        /// itself for a straight path), and every delta is relative to that anchor, not to the
+        /// previous waypoint. Coordinates are world coordinates, so the anchor carries the full
+        /// position and the deltas are small signed bytes. Local prediction still uses the full
+        /// per-tile path.
         /// </para>
         /// </remarks>
         public void WalkTo(int worldX, int worldY)
         {
             ClientPlayer me = _world.Me;
             if (me == null) return;
-
-            // The path comes from the same algorithm the server uses, so both ends agree about
-            // which tiles are reachable.
-            var path = new List<Position>(PathFinder.MaxPathLength);
 
             // Make sure the local collision window covers where the player is now.
             EnsureCollision(me.X, me.Y);
@@ -466,24 +706,22 @@ namespace DartScape.Client.Net
             // the click is simply ignored — the same as clicking a tile you cannot see.
             if (found == null || found.Count == 0) return;
 
-            path.AddRange(found);
-
-            if (path.Count > PathFinder.MaxPathLength)
-            {
-                path.RemoveRange(PathFinder.MaxPathLength, path.Count - PathFinder.MaxPathLength);
-            }
-
             // Guard against a pathfinder result that does not start next to the player: a gap
-            // there is a teleport, and the walk would look like a jump.
-            if (path[0].ChebyshevDistance(from) != 1) return;
+            // there is a teleport, and the walk would look like a jump. This check belongs to
+            // the per-tile path; collapsed corners can be many tiles from the player.
+            if (found[0].ChebyshevDistance(from) != 1) return;
 
-            int anchorX = path[0].X;
-            int anchorY = path[0].Y;
-            int count = path.Count;
+            List<Position> waypoints = PathFinder.CollapseWaypoints(from, found);
+            if (waypoints.Count == 0) return;
 
-            // Move locally right now. The server is told the same path and will agree; this is
-            // what makes the step start on the click instead of a round trip later.
-            _world.SetLocalPath(path, DartScape.Core.TimeUtil.MonotonicMs());
+            int anchorX = waypoints[0].X;
+            int anchorY = waypoints[0].Y;
+            int count = waypoints.Count;
+
+            // Move locally right now. The server is told the destination and will re-path from
+            // its own map; this is what makes the step start on the click instead of a round
+            // trip later.
+            _world.SetLocalPath(found, DartScape.Core.TimeUtil.MonotonicMs());
 
             Send(164, buffer =>
             {
@@ -494,8 +732,8 @@ namespace DartScape.Client.Net
 
                 for (int i = 1; i < count; i++)
                 {
-                    buffer.WriteByte(path[i].X - anchorX);
-                    buffer.WriteByte(path[i].Y - anchorY);
+                    buffer.WriteByte(waypoints[i].X - anchorX);
+                    buffer.WriteByte(waypoints[i].Y - anchorY);
                 }
 
                 buffer.WriteShortLE(anchorY);
@@ -581,13 +819,97 @@ namespace DartScape.Client.Net
             Send(opcode, buffer => buffer.WriteShort(index));
         }
 
+        // -- receiving --------------------------------------------------------
+
+        /// <summary>
+        /// Decodes queued inbound packets on the calling (UI) thread.
+        /// </summary>
+        /// <returns>The number of packets decoded by this call.</returns>
+        /// <remarks>
+        /// <para>
+        /// Bounded by <see cref="MaxPacketsPerPump"/> so a burst cannot stall a frame; the
+        /// rest stays queued for the next tick. Call it before advancing or rendering, and
+        /// from a test loop in place of the window timer.
+        /// </para>
+        /// <para>
+        /// Session resets requested by connect/disconnect are applied here too, on the same
+        /// thread that decodes, so <see cref="PacketDecoder.Reset"/> and
+        /// <see cref="ClientWorld.Reset"/> can never run in the middle of a decode.
+        /// </para>
+        /// </remarks>
+        public int Pump()
+        {
+            bool resetDecoder;
+            bool resetWorld;
+            bool applyWelcome = false;
+            int privilege = 0;
+            int flagged = 0;
+
+            lock (_incomingLock)
+            {
+                resetDecoder = _decoderResetPending;
+                resetWorld = _worldResetPending;
+                _decoderResetPending = false;
+                _worldResetPending = false;
+
+                if (_welcomePending)
+                {
+                    _welcomePending = false;
+                    applyWelcome = true;
+                    privilege = _pendingPrivilege;
+                    flagged = _pendingFlagged;
+                }
+            }
+
+            if (resetDecoder) PacketDecoder.Reset();
+            if (resetWorld) _world.Reset();
+
+            if (applyWelcome)
+            {
+                _world.MyPrivilege = privilege;
+                _world.AddChatMessage(flagged == 1
+                    ? "You have unread messages in your message centre."
+                    : "Welcome to DartScape.");
+            }
+
+            int processed = 0;
+            while (processed < MaxPacketsPerPump)
+            {
+                IncomingFrame frame;
+                lock (_incomingLock)
+                {
+                    if (_incoming.Count == 0) break;
+                    frame = _incoming.Dequeue();
+                }
+
+                try
+                {
+                    var buffer = new PacketBuffer(frame.Payload, 0, frame.Payload.Length);
+                    PacketDecoder.Handle(_world, frame.Opcode, buffer);
+                }
+                catch (Exception ex)
+                {
+                    // One malformed packet must not kill the UI thread.
+                    Log.Exception("Client", ex, "Decoding packet " + frame.Opcode);
+                }
+
+                processed++;
+            }
+
+            return processed;
+        }
+
         /// <summary>Closes the connection.</summary>
         public void Disconnect()
         {
+            // Invalidate any in-flight worker/reader so their late exits cannot overwrite the
+            // Disconnected state or close a future connection's transport.
+            Interlocked.Increment(ref _generation);
             _closed = true;
-            try { if (_stream != null) _stream.Dispose(); } catch (Exception) { }
-            try { if (_socket != null) _socket.Close(); } catch (Exception) { }
-            SetState(ConnectionState.Disconnected);
+
+            CloseCurrentTransport();
+            RequestSessionReset();
+            SetState(ConnectionState.Disconnected, null);
         }
     }
 }

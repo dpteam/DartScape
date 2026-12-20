@@ -18,6 +18,21 @@ namespace DartScape.Client
         public bool SoundEnabled = true;
         public string Theme = "light";
 
+        /// <summary>
+        /// Maps a theme value to the three the client knows; anything else becomes light.
+        /// </summary>
+        /// <remarks>
+        /// The launcher sends the theme it saved, so the value arrives already whitelisted.
+        /// The normalisation still belongs here: a hand-edited <c>config.ini</c> is the one
+        /// input the launcher does not control, and an unknown theme must not silently
+        /// render as whatever the first palette lookup happens to be.
+        /// </remarks>
+        public static string NormaliseTheme(string theme)
+        {
+            if (theme == "dark" || theme == "oled") return theme;
+            return "light";
+        }
+
         public static ClientConfig Load(string baseDir)
         {
             var config = new ClientConfig();
@@ -42,7 +57,7 @@ namespace DartScape.Client
             config.Height = Math.Max(480, ini.GetInt("client.height", config.Height));
             config.MusicEnabled = ini.GetBool("client.music", config.MusicEnabled);
             config.SoundEnabled = ini.GetBool("client.sound", config.SoundEnabled);
-            config.Theme = ini.GetString("client.theme", config.Theme);
+            config.Theme = NormaliseTheme(ini.GetString("client.theme", config.Theme));
             config.Revision = ini.GetInt("client.revision", config.Revision);
 
             return config;

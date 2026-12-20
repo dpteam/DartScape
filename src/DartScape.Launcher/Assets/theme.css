@@ -64,6 +64,13 @@ body.theme-dark .btn:hover  { background: #2b3644; }
 body.theme-dark .footer     { background: #1a202a; border-top: 1px solid #2f3f54; color: #7a889c; }
 body.theme-dark .worlds .row2 { border-bottom: 1px solid #232b37; }
 body.theme-dark .worlds .row2:hover { background: #232b37; }
+body.theme-dark .tbtn        { background: #232b37; border-color: #33445a; color: #d8dee8; }
+body.theme-dark .tbtn:hover  { background: #2b3644; }
+body.theme-dark .cardhead .mini { background: #232b37; border-color: #33445a; color: #d8dee8; }
+body.theme-dark .cardhead .mini:hover { background: #2b3644; }
+body.theme-dark .pill        { background: #232b37; color: #9aa8bb; }
+body.theme-dark .worlds .row2 .wjoin { background: #232b37; border-color: #33445a; color: #d8dee8; }
+body.theme-dark .worlds .row2 .wjoin:hover { background: #2b3644; }
 
 /* --- oled --------------------------------------------------------------- */
 /* True black throughout, so an OLED panel switches those pixels off. Text is
@@ -89,6 +96,13 @@ body.theme-oled .btn:hover  { background: #1a1a1a; }
 body.theme-oled .footer     { background: #000000; border-top: 1px solid #1f1f1f; color: #8a8a8a; }
 body.theme-oled .worlds .row2 { border-bottom: 1px solid #141414; }
 body.theme-oled .worlds .row2:hover { background: #0f0f0f; }
+body.theme-oled .tbtn        { background: #0f0f0f; border-color: #333333; color: #e8e8e8; }
+body.theme-oled .tbtn:hover  { background: #1a1a1a; }
+body.theme-oled .cardhead .mini { background: #0f0f0f; border-color: #333333; color: #e8e8e8; }
+body.theme-oled .cardhead .mini:hover { background: #1a1a1a; }
+body.theme-oled .pill        { background: #0f0f0f; color: #9a9a9a; }
+body.theme-oled .worlds .row2 .wjoin { background: #0f0f0f; border-color: #333333; color: #e8e8e8; }
+body.theme-oled .worlds .row2 .wjoin:hover { background: #1a1a1a; }
 
 /* --- layout ------------------------------------------------------------- */
 

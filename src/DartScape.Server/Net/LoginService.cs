@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
@@ -9,18 +10,24 @@ using DartScape.Core.Protocol;
 namespace DartScape.Server.Net
 {
     /// <summary>The outcome of a login attempt.</summary>
+    /// <remarks>
+    /// The numeric values are part of the wire protocol and the client's
+    /// DescribeLoginFailure table. BadRevision used to share 5 with AlreadyOnline, so an
+    /// already-online refusal was reported to the player as "your client is out of date";
+    /// AlreadyOnline now uses 6, which the client already maps to the right message.
+    /// </remarks>
     public enum LoginResult
     {
         /// <summary>The credentials were accepted; the session may continue.</summary>
         Success = 2,
-        /// <summary>Wrong client revision.</summary>
-        BadRevision = 5,
         /// <summary>Unknown account and registration is disabled.</summary>
         Rejected = 3,
         /// <summary>Wrong password.</summary>
         BadPassword = 4,
+        /// <summary>Wrong client revision.</summary>
+        BadRevision = 5,
         /// <summary>Already logged in.</summary>
-        AlreadyOnline = 5,
+        AlreadyOnline = 6,
         /// <summary>The world is full.</summary>
         WorldFull = 7,
         /// <summary>Rate limited.</summary>
@@ -48,7 +55,7 @@ namespace DartScape.Server.Net
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The RSA step is not a security boundary вЂ” the payload is a seed and a password
+    /// The RSA step is not a security boundary — the payload is a seed and a password
     /// sent over a plain socket. What it does provide is a cheap way to reject
     /// non-DartScape clients before they can consume a player slot, and it keeps a
     /// passive observer from reading passwords off the wire on a shared network.
@@ -63,20 +70,75 @@ namespace DartScape.Server.Net
     {
         private readonly RsaKeyPair _key;
         private readonly int _revision;
+        private readonly int _throttleMs;
+        private readonly Dictionary<string, long> _lastAttemptMs = new Dictionary<string, long>(StringComparer.Ordinal);
+        private readonly object _throttleLock = new object();
 
-        public LoginService(RsaKeyPair key, int revision)
+        public LoginService(RsaKeyPair key, int revision) : this(key, revision, 0)
+        {
+        }
+
+        /// <param name="throttleMs">
+        /// Minimum milliseconds between two login attempts from one address. Zero disables
+        /// throttling.
+        /// </param>
+        public LoginService(RsaKeyPair key, int revision, int throttleMs)
         {
             if (key == null) throw new ArgumentNullException("key");
             _key = key;
             _revision = revision;
+            _throttleMs = throttleMs < 0 ? 0 : throttleMs;
+        }
+
+        /// <summary>
+        /// Records an attempt and reports whether this address is still inside its
+        /// throttle window.
+        /// </summary>
+        /// <remarks>
+        /// The game port sees only the raw TCP peer address; it cannot resolve a proxy's
+        /// client address the way the web layer does with trusted X-Forwarded-For headers.
+        /// If players connect through a proxy or a shared NAT they share this bucket, which
+        /// is exactly why the default window is short.
+        /// </remarks>
+        private bool IsThrottled(string sourceAddress)
+        {
+            if (_throttleMs <= 0 || string.IsNullOrEmpty(sourceAddress)) return false;
+
+            long now = Core.TimeUtil.MonotonicMs();
+            lock (_throttleLock)
+            {
+                long last;
+                bool tooSoon = _lastAttemptMs.TryGetValue(sourceAddress, out last) &&
+                               now - last < _throttleMs;
+
+                // Rejected attempts also count as attempts, so hammering the port keeps
+                // the window closed instead of letting every other attempt through.
+                _lastAttemptMs[sourceAddress] = now;
+
+                // Keep the table from growing without bound on a long-running server.
+                if (_lastAttemptMs.Count > 4096)
+                {
+                    var stale = new List<string>();
+                    foreach (KeyValuePair<string, long> kv in _lastAttemptMs)
+                    {
+                        if (now - kv.Value > _throttleMs * 10L) stale.Add(kv.Key);
+                    }
+                    for (int i = 0; i < stale.Count; i++) _lastAttemptMs.Remove(stale[i]);
+                }
+
+                return tooSoon;
+            }
         }
 
         /// <summary>
         /// Performs the handshake over <paramref name="stream"/>.
         /// </summary>
         /// <param name="request">Populated on success.</param>
+        /// <param name="sourceAddress">
+        /// Raw peer address used for the per-address login throttle, or <c>null</c> to skip it.
+        /// </param>
         /// <returns><see cref="LoginResult.Success"/> or the reason for refusal.</returns>
-        public LoginResult Authenticate(Stream stream, out LoginRequest request)
+        public LoginResult Authenticate(Stream stream, out LoginRequest request, string sourceAddress = null)
         {
             request = null;
 
@@ -92,6 +154,8 @@ namespace DartScape.Server.Net
                     Log.Warning("Login", "Unexpected preamble opcode {0}.", preamble[0]);
                     return LoginResult.Malformed;
                 }
+
+                bool throttled = IsThrottled(sourceAddress);
 
                 // --- step 2: server seed, status and public modulus ---------
                 // The modulus is sent here rather than shipped with the client so that
@@ -109,8 +173,17 @@ namespace DartScape.Server.Net
                 stream.Flush();
 
                 // --- step 3: encrypted credentials ---------------------------
+                // The block is read even when throttled so the client's write is consumed
+                // before we send the status byte and close; closing with unread data can
+                // reset the connection and lose the status. No RSA work is done.
                 var block = new byte[Protocol.LoginBlockSize];
                 if (!ReadExact(stream, block, block.Length)) return LoginResult.Malformed;
+
+                if (throttled)
+                {
+                    Log.Info("Login", "Throttled login attempt from {0}.", sourceAddress);
+                    return LoginResult.LoginLimit;
+                }
 
                 byte[] plain = _key.DecryptBlock(block, 0);
                 if (plain == null)

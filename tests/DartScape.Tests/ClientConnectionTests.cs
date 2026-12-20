@@ -45,6 +45,7 @@ namespace DartScape.Tests
 
                 try
                 {
+                    LiveLoginPacing.Wait();
                     client.Connect(host, port, "Probe" + Rng(), "probe-password");
 
                     // The whole login happens on a background thread; wait for it to land.
@@ -53,14 +54,15 @@ namespace DartScape.Tests
                     Harness.Equal((int)ConnectionState.Connected, (int)state,
                         "connection state (failure reason: " + (client.LastError ?? "none") + ")");
 
-                    // Give the reader thread a moment to apply the initial packets.
-                    Harness.True(WaitFor(() => world.MyIndex >= 0, TimeSpan.FromSeconds(5)),
+                    // The reader thread only frames packets now; the UI thread (or this test
+                    // loop) has to Pump to decode them into the world.
+                    Harness.True(WaitFor(client, () => world.MyIndex >= 0, TimeSpan.FromSeconds(5)),
                         "the server told us our player index");
 
-                    Harness.True(WaitFor(() => world.BaseLevel[0] > 0, TimeSpan.FromSeconds(5)),
+                    Harness.True(WaitFor(client, () => world.BaseLevel[0] > 0, TimeSpan.FromSeconds(5)),
                         "the skill block arrived");
 
-                    Harness.True(WaitFor(() => world.Chat.Count > 0, TimeSpan.FromSeconds(5)),
+                    Harness.True(WaitFor(client, () => world.Chat.Count > 0, TimeSpan.FromSeconds(5)),
                         "the welcome message arrived");
 
                     Harness.True(world.MyX > 0 && world.MyY > 0,
@@ -86,13 +88,14 @@ namespace DartScape.Tests
 
                 try
                 {
+                    LiveLoginPacing.Wait();
                     client.Connect(host, port, "Probe" + Rng(), "probe-password");
 
                     ConnectionState state = WaitForState(client, TimeSpan.FromSeconds(20));
                     Harness.Equal((int)ConnectionState.Connected, (int)state,
                         "connected (reason: " + (client.LastError ?? "none") + ")");
 
-                    Harness.True(WaitFor(() => world.Me != null, TimeSpan.FromSeconds(5)), "local player");
+                    Harness.True(WaitFor(client, () => world.Me != null, TimeSpan.FromSeconds(5)), "local player");
 
                     int startX = world.MyX;
                     int startY = world.MyY;
@@ -101,7 +104,7 @@ namespace DartScape.Tests
                     // the result in the update packets, which is the whole round trip.
                     client.WalkTo(startX + 4, startY);
 
-                    bool moved = WaitFor(() => world.MyX != startX || world.MyY != startY,
+                    bool moved = WaitFor(client, () => world.MyX != startX || world.MyY != startY,
                         TimeSpan.FromSeconds(10));
 
                     Harness.True(moved, "the player moved from " + startX + "," + startY +
@@ -124,26 +127,29 @@ namespace DartScape.Tests
 
                 try
                 {
+                    LiveLoginPacing.Wait();
                     client.Connect(host, port, "Probe" + Rng(), "probe-password");
 
                     ConnectionState state = WaitForState(client, TimeSpan.FromSeconds(20));
                     Harness.Equal((int)ConnectionState.Connected, (int)state,
                         "connected (reason: " + (client.LastError ?? "none") + ")");
 
-                    Harness.True(WaitFor(() => world.Me != null, TimeSpan.FromSeconds(5)), "local player");
+                    Harness.True(WaitFor(client, () => world.Me != null, TimeSpan.FromSeconds(5)), "local player");
 
                     client.WalkTo(world.MyX + 4, world.MyY);
 
-                    Harness.True(WaitFor(() => world.IsLocalWalking, TimeSpan.FromSeconds(5)),
+                    Harness.True(WaitFor(client, () => world.IsLocalWalking, TimeSpan.FromSeconds(5)),
                         "the client started walking on the click");
 
                     // The window normally advances the local player every frame; there is no
                     // window here, so the test drives it. Without this the client never finishes
-                    // its path and the check below would be meaningless.
+                    // its path and the check below would be meaningless. Pump stands in for the
+                    // window tick's packet decode as well.
                     DateTime deadline = DateTime.UtcNow.AddSeconds(15);
 
                     while (world.IsLocalWalking && DateTime.UtcNow < deadline)
                     {
+                        client.Pump();
                         world.AdvanceLocal(DartScape.Core.TimeUtil.MonotonicMs());
                         Thread.Sleep(15);
                     }
@@ -151,8 +157,15 @@ namespace DartScape.Tests
                     Harness.False(world.IsLocalWalking, "the client finished walking");
 
                     // Two ticks of silence is enough for the server to catch up and for the
-                    // client to reconcile against its final position.
-                    Thread.Sleep(1500);
+                    // client to reconcile against its final position. Keep pumping so the
+                    // update packets are actually decoded.
+                    DateTime settle = DateTime.UtcNow.AddSeconds(3);
+                    while (DateTime.UtcNow < settle &&
+                           (world.ServerX != world.MyX || world.ServerY != world.MyY))
+                    {
+                        client.Pump();
+                        Thread.Sleep(15);
+                    }
 
                     Harness.True(world.ServerX >= 0, "the server position is known");
                     Harness.Equal(world.ServerX, world.MyX, "x agrees");
@@ -175,12 +188,14 @@ namespace DartScape.Tests
 
                 try
                 {
+                    LiveLoginPacing.Wait();
                     client.Connect(host, port, "Probe" + Rng(), "probe-password");
 
                     ConnectionState state = WaitForState(client, TimeSpan.FromSeconds(20));
                     Harness.Equal((int)ConnectionState.Connected, (int)state, "connected");
 
                     Thread.Sleep(2000);
+                    client.Pump();
 
                     Harness.Equal((int)ConnectionState.Connected, (int)client.State,
                         "still connected after two seconds of silence");
@@ -208,16 +223,18 @@ namespace DartScape.Tests
             return client.State;
         }
 
-        private static bool WaitFor(Func<bool> condition, TimeSpan timeout)
+        private static bool WaitFor(GameClient client, Func<bool> condition, TimeSpan timeout)
         {
             DateTime deadline = DateTime.UtcNow + timeout;
 
             while (DateTime.UtcNow < deadline)
             {
+                client.Pump();
                 if (condition()) return true;
                 Thread.Sleep(50);
             }
 
+            client.Pump();
             return condition();
         }
 

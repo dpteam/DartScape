@@ -21,7 +21,10 @@ namespace DartScape.Launcher
         {
             Log.Configure("launcher", new LogOptions
             {
-                Directory = Path.Combine(LauncherSettings.DataDirectory, "logs"),
+                // Default log directory is <exe>\logs, per the project rule
+                // logs\<role>_<yyyyMMdd_HHmmss>.log. The old launcher-data\logs
+                // location is deliberately dropped so the launcher follows the
+                // same rule as the server and the client.
                 EchoToConsole = false,
                 MinimumLevel = LogLevel.Information
             });

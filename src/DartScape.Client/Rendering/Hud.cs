@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using DartScape.Client.Rendering;
 
@@ -9,8 +9,8 @@ namespace DartScape.Client.Rendering
     /// connection overlay.
     /// </summary>
     /// <remarks>
-    /// The layout follows the original game's proportions вЂ” a fixed 765x503 canvas with
-    /// the sidebar on the right and the chat box bottom-left вЂ” because that is the shape
+    /// The layout follows the original game's proportions — a fixed 765x503 canvas with
+    /// the sidebar on the right and the chat box bottom-left — because that is the shape
     /// people recognise, and because a fixed layout means the interface never reflows into
     /// something unreadable at an odd window size. The framebuffer is scaled to the window
     /// instead.
@@ -122,11 +122,15 @@ namespace DartScape.Client.Rendering
             target.FillRect(x, y, width, height, PanelBg);
             target.FillRect(x, y, 1, height, PanelEdge);
 
-            // Tab strip.
+            // Tab strip. world.Tab is public state that anything could set, so clamp it rather
+            // than indexing Tabs with a stray value and throwing inside the render loop.
             int tabWidth = width / Tabs.Length;
+            int activeTab = world.Tab;
+            if (activeTab < 0 || activeTab >= Tabs.Length) activeTab = 0;
+
             for (int i = 0; i < Tabs.Length; i++)
             {
-                bool active = world.Tab == i;
+                bool active = activeTab == i;
                 int tx = x + i * tabWidth;
 
                 target.FillRect(tx, y, tabWidth - 1, 22, active ? PanelEdge : HeaderBg);
@@ -136,12 +140,12 @@ namespace DartScape.Client.Rendering
 
             int contentY = y + 26;
 
-            switch (world.Tab)
+            switch (activeTab)
             {
                 case 0: DrawSkills(target, world, x, contentY, width); break;
                 case 1: DrawInventory(target, world, x, contentY, width); break;
                 case 2: DrawEquipment(target, world, x, contentY, width); break;
-                default: DrawPlaceholder(target, x, contentY, width, Tabs[world.Tab]); break;
+                default: DrawPlaceholder(target, x, contentY, width, Tabs[activeTab]); break;
             }
         }
 

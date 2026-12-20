@@ -29,15 +29,10 @@ namespace DartScape.Game
         public static bool IsInReach(Player player, Npc npc)
         {
             if (player == null || npc == null) return false;
-            if (player.Position.Plane != npc.Position.Plane) return false;
 
-            int size = npc.Definition != null ? npc.Definition.Size : 1;
-            if (size < 1) size = 1;
-
-            int dx = player.Position.X - npc.Position.X;
-            int dy = player.Position.Y - npc.Position.Y;
-
-            return dx >= -1 && dx <= size && dy >= -1 && dy <= size;
+            // Delegate to the NPC's own footprint test so combat, NPC AI and click handling
+            // cannot drift apart.
+            return npc.IsAdjacentTo(player.Position);
         }
 
         /// <summary>The action name at an option index, or <c>null</c>.</summary>
@@ -57,6 +52,12 @@ namespace DartScape.Game
             if (world == null || player == null || npc == null) return;
 
             player.FaceTile = npc.Position;
+
+            // A new targeted option replaces whatever the player was fighting. The
+            // out-of-reach branch already cleared the target; doing it here too stops
+            // talking to NPC B from silently keeping the attack on NPC A.
+            player.CombatTargetNpc = -1;
+            player.CombatTargetPlayer = -1;
 
             string action = ActionName(npc, option);
 

@@ -115,6 +115,19 @@ Write-Host 'Server package'
 Copy-ProjectOutput 'DartScape.Server' $serverDir
 Copy-Cache $serverDir
 
+# The operator's firewall helper ships in the server package so the README's
+# tools\firewall.ps1 instruction works from the extracted archive.
+$serverTools = Join-Path $serverDir 'tools'
+New-Item -ItemType Directory -Path $serverTools -Force | Out-Null
+
+foreach ($tool in @('firewall.ps1', 'firewall.cmd')) {
+    $source = Join-Path $repoRoot ('tools\' + $tool)
+    if (-not (Test-Path $source)) { throw ("Firewall helper not found: {0}" -f $source) }
+    Copy-Item -Path $source -Destination $serverTools -Force
+}
+
+Write-Host '  staged tools\firewall.ps1 and tools\firewall.cmd'
+
 # A first-run configuration the operator can edit rather than invent.
 $serverConfig = @'
 # DartScape server configuration
@@ -157,6 +170,8 @@ privateOnly = true
 port = 43597
 enabled = true
 maxTunnels = 64
+# Per-tunnel byte rate limit, bytes per second. 0 disables shaping.
+rateLimit = 0
 
 [logging]
 level = Information
@@ -219,15 +234,15 @@ HOSTING
 -------
 1. Open server\DartScape.Server.exe and let it start once. It writes
    server\config.ini and prints an admin token to the console.
-2. Forward these TCP ports on your router:
+2. Forward exactly one TCP port on your router:
 
      43594   game
-     43595   status site  (put Nginx Proxy Manager in front of it)
-     43597   relay        (only if players behind the same router need it)
 
-   Do NOT forward 43596. That is the admin panel, and it is meant to be reachable
-   only from your own network.
-3. tools\firewall.ps1 opens exactly those ports on Windows Firewall.
+   Do NOT forward 43595 (status site), 43596 (admin panel) or 43597 (relay).
+   They are local-network services: reach the status site through Nginx Proxy
+   Manager on the LAN, and the admin panel directly on the LAN.
+3. From the server folder, run tools\firewall.ps1 (or tools\firewall.cmd) to
+   open the firewall rules. It reads the ports from server\config.ini.
 
 REQUIREMENTS
 ------------
@@ -249,17 +264,17 @@ Write-Host 'Archiving'
 $zipName = "dartscape-$Version.zip"
 $zipPath = Join-Path $dist $zipName
 
-# Compress-Archive is PowerShell 5.0+. Fall back to the .NET API on older hosts.
-$useCmdlet = $null -ne (Get-Command Compress-Archive -ErrorAction SilentlyContinue)
+# Compress-Archive is PowerShell 5.0+. There is deliberately no fallback to
+# System.IO.Compression.FileSystem: that assembly is .NET 4.5 and does not
+# exist on the .NET 4.0 / XP hosts this project supports.
+$compress = Get-Command Compress-Archive -ErrorAction SilentlyContinue
 
-if ($useCmdlet) {
-    Compress-Archive -Path (Join-Path $dist 'server'), (Join-Path $dist 'client'),
-        (Join-Path $dist 'READ-ME-FIRST.txt') -DestinationPath $zipPath -CompressionLevel Optimal
+if ($null -eq $compress) {
+    throw 'Compress-Archive is required to build the release zip (PowerShell 5.0 or newer).'
 }
-else {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($dist, $zipPath)
-}
+
+Compress-Archive -Path (Join-Path $dist 'server'), (Join-Path $dist 'client'),
+    (Join-Path $dist 'READ-ME-FIRST.txt') -DestinationPath $zipPath -CompressionLevel Optimal
 
 $zipSize = (Get-Item $zipPath).Length
 Write-Host ("  {0} ({1:N1} MB)" -f $zipName, ($zipSize / 1MB))

@@ -168,6 +168,7 @@ namespace DartScape.Core.Cache
         /// </remarks>
         public int GetSmart()
         {
+            Require(1);
             int peek = _data[_position] & 0xFF;
             return peek < 128 ? GetUnsignedByte() : GetUnsignedShort() - 0x8000;
         }
@@ -187,6 +188,7 @@ namespace DartScape.Core.Cache
         /// </remarks>
         public int GetSmartB()
         {
+            Require(1);
             int peek = _data[_position] & 0xFF;
             return peek < 128 ? GetUnsignedByte() - 64 : GetUnsignedShort() - 0xC000;
         }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using DartScape.Core.Diagnostics;
 using DartScape.Core.Protocol;
@@ -10,7 +10,7 @@ namespace DartScape.Client.Net
     /// </summary>
     /// <remarks>
     /// Every reader here mirrors a specific writer in the server's
-    /// <c>UpdateEncoder</c>. When one side changes, the other must change with it вЂ” that
+    /// <c>UpdateEncoder</c>. When one side changes, the other must change with it — that
     /// pairing is the reason both are small, explicit and commented rather than clever.
     /// </remarks>
     public static class PacketDecoder
@@ -136,6 +136,29 @@ namespace DartScape.Client.Net
             world.ForceLocalPosition(x, y, plane);
         }
 
+        /// <summary>
+        /// The tile the server computed relative offsets against.
+        /// </summary>
+        /// <remarks>
+        /// The local player is deliberately predicted a step or two ahead of the server, so
+        /// the server's own position (the shadow tracked from update bits) is what relative
+        /// ground-item and spawn offsets must be added to. Using the predicted position put
+        /// every spawned entity and item a couple of tiles away from where the server meant.
+        /// Falls back to the predicted position only before the first position packet has
+        /// seeded the shadow.
+        /// </remarks>
+        private static void ServerOrigin(ClientWorld world, out int x, out int y)
+        {
+            x = world.ServerX;
+            y = world.ServerY;
+
+            if (x < 0 || y < 0)
+            {
+                x = world.MyX;
+                y = world.MyY;
+            }
+        }
+
         private static void DecodeContainer(ClientWorld world, PacketBuffer buffer)
         {
             int interfaceId = buffer.ReadUnsignedShort();
@@ -148,8 +171,22 @@ namespace DartScape.Client.Net
             while (payload.Remaining > 0)
             {
                 int slot = payload.ReadSmart();
-                int amount = payload.ReadSmart();
-                if (amount == 0) amount = 255;
+                if (payload.Remaining < 1) break;
+
+                // Wire format matches World.SendContainerContents: smart slot, one byte amount
+                // (255 means the real 32-bit amount follows), then the item id plus one.
+                int amountByte = payload.ReadUnsignedByte();
+                int amount;
+                if (amountByte < 255)
+                {
+                    amount = amountByte;
+                }
+                else
+                {
+                    if (payload.Remaining < 4) break;
+                    amount = payload.ReadInt();
+                }
+
                 if (payload.Remaining < 2) break;
                 int itemId = payload.ReadUnsignedShort() - 1;
 
@@ -169,8 +206,10 @@ namespace DartScape.Client.Net
             int localX = buffer.ReadUnsignedShortLE();
             int localY = buffer.ReadUnsignedShortLE();
 
-            int x = world.MyX - 8 + localX;
-            int y = world.MyY - 8 + localY;
+            int originX, originY;
+            ServerOrigin(world, out originX, out originY);
+            int x = originX - 8 + localX;
+            int y = originY - 8 + localY;
 
             var item = new ClientGroundItem { ItemId = itemId, Amount = amount, X = x, Y = y, Plane = plane };
             world.GroundItems.Add(item);
@@ -183,13 +222,19 @@ namespace DartScape.Client.Net
             int localX = buffer.ReadUnsignedShortLE();
             int localY = buffer.ReadUnsignedShortLE();
 
-            int x = world.MyX - 8 + localX;
-            int y = world.MyY - 8 + localY;
+            int originX, originY;
+            ServerOrigin(world, out originX, out originY);
+            int x = originX - 8 + localX;
+            int y = originY - 8 + localY;
+
+            // The remove packet carries no plane, so match against the local plane as well
+            // as the tile; otherwise a stack with the same id on another floor is removed.
+            int plane = world.MyPlane;
 
             for (int i = world.GroundItems.Count - 1; i >= 0; i--)
             {
                 ClientGroundItem item = world.GroundItems[i];
-                if (item.ItemId == itemId && item.X == x && item.Y == y)
+                if (item.ItemId == itemId && item.X == x && item.Y == y && item.Plane == plane)
                 {
                     world.GroundItems.RemoveAt(i);
                     return;
@@ -205,13 +250,16 @@ namespace DartScape.Client.Net
             int localY = buffer.ReadUnsignedShortLE();
             int amount = buffer.ReadUnsignedShort();
 
-            int x = world.MyX - 8 + localX;
-            int y = world.MyY - 8 + localY;
+            int originX, originY;
+            ServerOrigin(world, out originX, out originY);
+            int x = originX - 8 + localX;
+            int y = originY - 8 + localY;
+            int plane = world.MyPlane;
 
             for (int i = 0; i < world.GroundItems.Count; i++)
             {
                 ClientGroundItem item = world.GroundItems[i];
-                if (item.ItemId == itemId && item.X == x && item.Y == y)
+                if (item.ItemId == itemId && item.X == x && item.Y == y && item.Plane == plane)
                 {
                     item.Amount = amount;
                     return;
@@ -261,8 +309,8 @@ namespace DartScape.Client.Net
                     int plane = buffer.ReadBits(2);
                     buffer.ReadBits(1);                       // clear waypoint queue
                     bool block = buffer.ReadBits(1) == 1;
-                    int y = buffer.ReadBits(7);
-                    int x = buffer.ReadBits(7);
+                    int y = buffer.ReadBits(14);
+                    int x = buffer.ReadBits(14);
 
                     // Type 3 is the server telling us we were moved absolutely: a teleport, a
                     // respawn, or a correction it decided on. That is authoritative, so the
@@ -272,8 +320,25 @@ namespace DartScape.Client.Net
                 }
             }
 
-            // Other players already known.
+            // Other players already known. The server's list can only shrink at the tail
+            // (a middle removal triggers a resync that sends count 0 and re-adds everyone),
+            // so mirror it by dropping the stale tail before reading the surviving entries.
+            // Without this truncation the client list keeps old entries and every later
+            // movement bit is applied to the wrong player.
             int count = buffer.ReadBits(8);
+            var droppedPlayers = new List<int>(4);
+
+            if (count < LocalPlayers.Count)
+            {
+                for (int i = count; i < LocalPlayers.Count; i++) droppedPlayers.Add(LocalPlayers[i]);
+                LocalPlayers.RemoveRange(count, LocalPlayers.Count - count);
+            }
+            else if (count > LocalPlayers.Count)
+            {
+                Log.Debug("Client", "Player update count {0} exceeds local list {1}.", count, LocalPlayers.Count);
+                count = LocalPlayers.Count;
+            }
+
             for (int i = 0; i < count; i++)
             {
                 int index = LocalPlayers[i];
@@ -300,7 +365,11 @@ namespace DartScape.Client.Net
                 }
             }
 
-            // Newly visible players.
+            // Newly visible players. The server computes dx/dy against its own tile, not
+            // the client's predicted one, so place them relative to the server shadow.
+            int originX, originY;
+            ServerOrigin(world, out originX, out originY);
+
             while (true)
             {
                 int index = buffer.ReadBits(11);
@@ -323,14 +392,22 @@ namespace DartScape.Client.Net
                 int dx = buffer.ReadBits(5);
                 if (dx > 15) dx -= 32;
 
-                player.X = world.MyX + dx;
-                player.Y = world.MyY + dy;
+                player.X = originX + dx;
+                player.Y = originY + dy;
                 player.LastX = player.X;
                 player.LastY = player.Y;
                 player.Plane = world.MyPlane;
             }
 
             buffer.FinishBitRead();
+
+            // Entities truncated out of the list and not re-added by a resync have left the
+            // view; drop their world entry so they stop rendering and stop absorbing clicks.
+            for (int i = 0; i < droppedPlayers.Count; i++)
+            {
+                int index = droppedPlayers[i];
+                if (!LocalPlayers.Contains(index)) world.Players[index] = null;
+            }
 
             for (int i = 0; i < observed.Count; i++)
             {
@@ -512,9 +589,10 @@ namespace DartScape.Client.Net
             for (int i = 0; i < 5; i++) player.Colours[i] = buffer.ReadUnsignedByte();
             for (int i = 0; i < 7; i++) player.BodyParts[i] = buffer.ReadUnsignedShort();
 
-            // Combat level is optional: an older server does not send it, and a missing
-            // tail must not be read as zero damage or a truncated packet.
-            if (buffer.Remaining >= 2) player.CombatLevel = buffer.ReadUnsignedShort();
+            // The combat level is the final short of the single layout defined by
+            // UpdateEncoder.BuildAppearance: 12 equipment shorts, 5 colours, 7 body parts,
+            // then the combat level. There is no separate weapon short before it.
+            player.CombatLevel = buffer.ReadUnsignedShort();
 
             player.AppearanceReceived = true;
         }
@@ -527,7 +605,23 @@ namespace DartScape.Client.Net
 
             buffer.StartBitRead();
 
+            // Mirror the server's NPC list: truncate the stale tail to the count before
+            // reading movement, then append the new entries that follow. A middle removal
+            // is handled by a resync (count 0, every visible NPC re-sent as new).
             int count = buffer.ReadBits(8);
+            var droppedNpcs = new List<int>(4);
+
+            if (count < LocalNpcs.Count)
+            {
+                for (int i = count; i < LocalNpcs.Count; i++) droppedNpcs.Add(LocalNpcs[i]);
+                LocalNpcs.RemoveRange(count, LocalNpcs.Count - count);
+            }
+            else if (count > LocalNpcs.Count)
+            {
+                Log.Debug("Client", "NPC update count {0} exceeds local list {1}.", count, LocalNpcs.Count);
+                count = LocalNpcs.Count;
+            }
+
             for (int i = 0; i < count; i++)
             {
                 int index = LocalNpcs[i];
@@ -554,6 +648,10 @@ namespace DartScape.Client.Net
                 }
             }
 
+            // Offsets are against the server's tile, not the client's predicted position.
+            int originX, originY;
+            ServerOrigin(world, out originX, out originY);
+
             while (true)
             {
                 int index = buffer.ReadBits(14);
@@ -578,14 +676,21 @@ namespace DartScape.Client.Net
 
                 if (buffer.ReadBits(1) == 1) observed.Add(index);
 
-                npc.X = world.MyX + dx;
-                npc.Y = world.MyY + dy;
+                npc.X = originX + dx;
+                npc.Y = originY + dy;
                 npc.LastX = npc.X;
                 npc.LastY = npc.Y;
                 npc.Plane = world.MyPlane;
             }
 
             buffer.FinishBitRead();
+
+            // Drop NPCs truncated out of the list that a resync did not re-add.
+            for (int i = 0; i < droppedNpcs.Count; i++)
+            {
+                int index = droppedNpcs[i];
+                if (!LocalNpcs.Contains(index)) world.Npcs[index] = null;
+            }
 
             for (int i = 0; i < observed.Count; i++)
             {

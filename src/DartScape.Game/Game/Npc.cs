@@ -75,16 +75,27 @@ namespace DartScape.Game
             get { return Dead || Hitpoints <= 0; }
         }
 
-        /// <summary>True when <paramref name="other"/> is within one tile, accounting for size.</summary>
+        /// <summary>
+        /// True when <paramref name="other"/> is within melee reach of this NPC's footprint.
+        /// </summary>
+        /// <remarks>
+        /// The anchor is the footprint's south-west corner, so the reach is asymmetric: one
+        /// tile west/south of the anchor, or the full footprint width east/north of it. Using
+        /// <see cref="Math.Abs"/> on both axes wrongly made a size-2 NPC adjacent to a player
+        /// two tiles west or south of its anchor. <see cref="NpcActions.IsInReach"/> delegates
+        /// here so the attack check and the walk-to-NPC pathfinder use one rule.
+        /// </remarks>
         public bool IsAdjacentTo(Position other)
         {
             if (Position.Plane != other.Plane) return false;
 
             int reach = Size;
-            int dx = Math.Abs(Position.X - other.X);
-            int dy = Math.Abs(Position.Y - other.Y);
+            if (reach < 1) reach = 1;
 
-            return dx <= reach && dy <= reach;
+            int dx = other.X - Position.X;
+            int dy = other.Y - Position.Y;
+
+            return dx >= -1 && dx <= reach && dy >= -1 && dy <= reach;
         }
 
         public void ClearUpdateFlags()

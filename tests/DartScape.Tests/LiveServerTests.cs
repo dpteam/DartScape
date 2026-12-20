@@ -43,6 +43,8 @@ namespace DartScape.Tests
             {
                 string name = "Probe" + Rng();
 
+                LiveLoginPacing.Wait();
+
                 using (var socket = new TcpClient())
                 {
                     IAsyncResult connect = socket.BeginConnect(host, port, null, null);

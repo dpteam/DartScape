@@ -65,7 +65,7 @@ namespace DartScape.Core.Cache
 
         /// <summary>
         /// Opens a cache directory. Returns <c>null</c> (with a logged reason) when the
-        /// files are absent вЂ” the caller decides whether that is fatal, because the
+        /// files are absent — the caller decides whether that is fatal, because the
         /// client can still show "no cache" and the server can run without one.
         /// </summary>
         public static FileStore Open(string directory)
@@ -122,7 +122,7 @@ namespace DartScape.Core.Cache
 
         /// <summary>
         /// Reads one file. Returns <c>null</c> when the id is out of range or the
-        /// sector chain is corrupt вЂ” a corrupt cache must never throw into the
+        /// sector chain is corrupt — a corrupt cache must never throw into the
         /// render loop.
         /// </summary>
         public byte[] Read(int store, int fileId)
@@ -158,10 +158,14 @@ namespace DartScape.Core.Cache
             int length = ((header[0] & 0xFF) << 16) | ((header[1] & 0xFF) << 8) | (header[2] & 0xFF);
             int sector = ((header[3] & 0xFF) << 16) | ((header[4] & 0xFF) << 8) | (header[5] & 0xFF);
 
-            if (length <= 0 || sector <= 0) return null;
+            // Sector 0 is a real sector, not a sentinel: shipped landscape files use it, and
+            // rejecting it makes whole regions vanish from collision and rendering. The upper
+            // bound is exclusive because valid sector ids run 0 .. maxSector - 1; `> maxSector`
+            // let a bad chain point one sector past the end.
+            if (length <= 0 || sector < 0) return null;
 
             long maxSector = _data.Length / SectorSize;
-            if (sector > maxSector) return null;
+            if (sector >= maxSector) return null;
 
             var result = new byte[length];
             int read = 0;
@@ -170,7 +174,7 @@ namespace DartScape.Core.Cache
 
             while (read < length)
             {
-                if (sector <= 0 || sector > maxSector) return null;
+                if (sector < 0 || sector >= maxSector) return null;
                 if (++guard > 0x10000) return null;   // cyclic chain guard
 
                 _data.Position = (long)sector * SectorSize;
@@ -263,16 +267,16 @@ namespace DartScape.Core.Cache
     /// Two layouts exist in the wild and both are supported here:
     /// </para>
     /// <para>
-    /// <b>Legacy 317</b> вЂ” a 2-byte file count, then per file a 4-byte name hash,
+    /// <b>Legacy 317</b> — a 2-byte file count, then per file a 4-byte name hash,
     /// a 4-byte length and a 4-byte offset; then the bodies; then a tail of
     /// null-terminated names. Offsets are relative to the end of the header.
     /// </para>
     /// <para>
-    /// <b>Modern (377+)</b> вЂ” a 3-byte decompressed length and a 3-byte stored
+    /// <b>Modern (377+)</b> — a 3-byte decompressed length and a 3-byte stored
     /// length up front; when they differ the remainder is a bzip2 stream. After
     /// decompression: a 2-byte file count, then per file a 4-byte name hash, a
     /// 3-byte size and a 3-byte stored size (10 bytes); bodies follow immediately
-    /// and there is no name table at all вЂ” lookup is by hash only.
+    /// and there is no name table at all — lookup is by hash only.
     /// </para>
     /// <para>
     /// The format is detected rather than configured, because a cache directory
@@ -330,51 +334,61 @@ namespace DartScape.Core.Cache
         {
             if (payload == null || payload.Length < 6) return null;
 
-            byte[] body = payload;
-            bool compressed = false;
-
             // Modern header: two 3-byte lengths. Equal means "stored verbatim".
             int declaredLength = (payload[0] << 16) | (payload[1] << 8) | payload[2];
             int storedLength = (payload[3] << 16) | (payload[4] << 8) | payload[5];
 
             if (declaredLength != storedLength)
             {
-                if (storedLength <= 0 || 6 + storedLength > payload.Length) return null;
+                // The two prefixes differ, which either means a compressed modern archive or a
+                // legacy archive whose first bytes merely look like lengths. Try to decompress
+                // and parse modern; if that fails, the legacy parser must still see the original
+                // payload (not a stripped body) so a genuinely legacy archive is not rejected.
+                string failure = null;
 
-                try
+                if (storedLength > 0 && 6 + storedLength <= payload.Length)
                 {
-                    body = Bzip2.DecompressJagex(payload, 6, storedLength, declaredLength);
-                    compressed = true;
+                    try
+                    {
+                        byte[] body = Bzip2.DecompressJagex(payload, 6, storedLength, declaredLength);
+                        Archive modern = ParseModern(body);
+                        if (modern != null)
+                        {
+                            modern.WasCompressed = true;
+                            return modern;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex.Message;
+                    }
                 }
-                catch (Exception ex)
-                {
-                    Log.Warning("Cache", "bzip2 decompression failed: {0}", ex.Message);
-                    return null;
-                }
+
+                Archive legacy = ParseLegacy(payload);
+                if (legacy != null) return legacy;
+
+                if (failure != null) Log.Warning("Cache", "bzip2 decompression failed: {0}", failure);
+                return null;
             }
-            else if (declaredLength > 0 && declaredLength == payload.Length - 6)
+
+            if (declaredLength > 0 && declaredLength == payload.Length - 6)
             {
-                // Explicitly "stored" вЂ” the body is everything after the 6-byte header.
-                body = new byte[declaredLength];
+                // Explicitly "stored" — the body is everything after the 6-byte header.
+                byte[] body = new byte[declaredLength];
                 Buffer.BlockCopy(payload, 6, body, 0, declaredLength);
-            }
-            else
-            {
-                // Legacy layout has no length prefix at all: the first two bytes are
-                // the file count. Nothing to strip.
-                body = payload;
+
+                Archive modern = ParseModern(body);
+                if (modern != null) return modern;
+
+                // The header looked modern but the body did not validate; retry as legacy on
+                // the original bytes.
+                return ParseLegacy(payload);
             }
 
-            Archive result = ParseModern(body);
-            if (result != null)
-            {
-                result.WasCompressed = compressed;
-                return result;
-            }
-
-            result = ParseLegacy(body);
-            if (result != null) result.WasCompressed = compressed;
-            return result;
+            // No modern header interpretation applied: try modern on the raw bytes, then legacy.
+            Archive result = ParseModern(payload);
+            if (result != null) return result;
+            return ParseLegacy(payload);
         }
 
         /// <summary>377+ layout: 2-byte count, 10-byte entries, no names.</summary>
@@ -422,7 +436,7 @@ namespace DartScape.Core.Cache
             return new Archive(body, hashes, lengths, stored, offsets, headerEnd, null);
         }
 
-        /// <summary>Legacy 317 layout: 2-byte count, 12-byte entries, name tail.</summary>
+        /// <summary>Legacy 317 layout: 2-byte count, 12-byte entries, body, name tail.</summary>
         private static Archive ParseLegacy(byte[] body)
         {
             if (body.Length < 6) return null;
@@ -450,25 +464,30 @@ namespace DartScape.Core.Cache
                 if (lengths[i] < 0 || offsets[i] < 0) return null;
             }
 
-            // The name table sits at the very end: count null-terminated strings.
-            var names = new string[count];
-            int cursor = body.Length;
-            bool ok = true;
+            // Bodies follow the header; entry offsets are relative to the end of the header.
+            int bodyStart = headerEnd;
+            long bodyTotal = MaxEnd(lengths, offsets);
+            if (bodyStart + bodyTotal > body.Length) return null;
 
-            for (int i = count - 1; i >= 0; i--)
+            // The name table sits after the bodies. Read it forward as null-terminated names,
+            // tolerating leading zero padding (some writers store a zero before each name).
+            int namesStart = bodyStart + (int)bodyTotal;
+            var names = new string[count];
+            int nameCount = 0;
+            int cursor = namesStart;
+
+            while (nameCount < count && cursor < body.Length)
             {
-                int end = cursor;
-                int start = end - 1;
-                while (start > headerEnd && body[start] != 0) start--;
-                if (start < headerEnd) { ok = false; break; }
-                names[i] = TextEncoding.GetString(body, start + 1, end - start - 1);
-                cursor = start;
+                while (cursor < body.Length && body[cursor] == 0) cursor++;
+                if (cursor >= body.Length) break;
+
+                int start = cursor;
+                while (cursor < body.Length && body[cursor] != 0 && body[cursor] != 10) cursor++;
+                names[nameCount++] = TextEncoding.GetString(body, start, cursor - start);
+                if (cursor < body.Length) cursor++;
             }
 
-            int bodyStart = headerEnd;
-            if (ok) bodyStart = Math.Max(headerEnd, cursor + 1);
-            if (bodyStart + MaxEnd(lengths, offsets) > body.Length) return null;
-
+            bool ok = nameCount == count;
             return new Archive(body, hashes, lengths, stored, offsets, bodyStart, ok ? names : null);
         }
 

@@ -28,7 +28,7 @@ namespace DartScape.Core.Cache
         /// <summary>True for a members-only region.</summary>
         public bool Members;
 
-        /// <summary>Packed identity, <c>(regionX &lt;&lt; 8) | regionY</c>.</summary>
+        /// <summary>Packed identity as stored in <c>map_index</c>, <c>(regionX &lt;&lt; 8) | regionY</c>.</summary>
         public int Packed
         {
             get { return (RegionX << 8) | (RegionY & 0xFF); }
@@ -51,12 +51,20 @@ namespace DartScape.Core.Cache
     /// </remarks>
     public sealed class MapIndex
     {
-        private readonly Dictionary<int, MapIndexEntry> _byPacked = new Dictionary<int, MapIndexEntry>(1024);
+        // Key each region by the full 32 bits of both coordinates. The old packed
+        // (regionX << 8) | (regionY & 0xFF) aliased a negative regionY (from the signed shift in
+        // WorldMap.RegionOf) onto the real row 255.
+        private readonly Dictionary<long, MapIndexEntry> _byKey = new Dictionary<long, MapIndexEntry>(1024);
+
+        private static long Key(int regionX, int regionY)
+        {
+            return ((long)regionX << 32) | (uint)regionY;
+        }
 
         /// <summary>Number of regions in the table.</summary>
         public int Count
         {
-            get { return _byPacked.Count; }
+            get { return _byKey.Count; }
         }
 
         /// <summary>Parses a <c>map_index</c> payload.</summary>
@@ -81,7 +89,7 @@ namespace DartScape.Core.Cache
                     Members = buffer.GetUnsignedByte() != 0
                 };
 
-                index._byPacked[packed] = entry;
+                index._byKey[Key(entry.RegionX, entry.RegionY)] = entry;
             }
 
             return index;
@@ -90,13 +98,13 @@ namespace DartScape.Core.Cache
         /// <summary>Looks up a region by its grid position.</summary>
         public bool TryGet(int regionX, int regionY, out MapIndexEntry entry)
         {
-            return _byPacked.TryGetValue((regionX << 8) | (regionY & 0xFF), out entry);
+            return _byKey.TryGetValue(Key(regionX, regionY), out entry);
         }
 
         /// <summary>Every region in the table, in no particular order.</summary>
         public IEnumerable<MapIndexEntry> Entries
         {
-            get { return _byPacked.Values; }
+            get { return _byKey.Values; }
         }
     }
 }

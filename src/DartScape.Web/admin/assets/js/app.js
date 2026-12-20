@@ -249,6 +249,8 @@
         /* Some endpoints report a soft failure (HTTP 200, ok:false) together
            with useful output — e.g. a command that was not recognised. Keep
            that payload on the error so the caller can still render it. */
+        /* A rejected command (HTTP 422, ok:false) also carries its dispatcher
+           output here; runCommand renders it instead of the generic message. */
         finish({
           status: xhr.status,
           error: data.error || 'http-' + xhr.status,
@@ -1003,8 +1005,8 @@
       dom.consoleInput.focus();
 
       if (err) {
-        /* A rejected command still carries the dispatcher's explanation in
-           `output` (HTTP 200, ok:false). Show that instead of a generic line. */
+        /* A rejected command (HTTP 422, ok:false) still carries the dispatcher's
+           explanation in `output`. Show that instead of a generic line. */
         var reason = err.data && err.data.output;
         if (reason && reason.length) {
           for (var r = 0; r < reason.length; r++) {

@@ -49,6 +49,7 @@ namespace DartScape.Client
         private string _passwordText = "";
         private bool _passwordFocused;
         private string _loginStatus = "";
+        private ConnectionState _lastConnectionState = ConnectionState.Disconnected;
 
         // -- chat input -------------------------------------------------------
         private bool _chatMode;
@@ -90,8 +91,9 @@ namespace DartScape.Client
             _hud = new Hud(_text);
 
             _client = new GameClient(config, _world);
-            _client.StateChanged += OnConnectionStateChanged;
 
+            // Decoding now happens on the UI thread (see GameClient.Pump), so this sink is
+            // only invoked from the UI thread too.
             PacketDecoder.SetChatSink((name, message, rights) =>
             {
                 string prefix = rights >= 2 ? "[Admin] " : rights == 1 ? "[Mod] " : "";
@@ -114,42 +116,39 @@ namespace DartScape.Client
             Resize += (s, e) => Invalidate();
         }
 
-        private void OnConnectionStateChanged(ConnectionState state)
+        /// <summary>
+        /// Applies a connection-state transition on the UI thread.
+        /// </summary>
+        /// <remarks>
+        /// This used to be an event handler that marshalled through <c>BeginInvoke</c> from the
+        /// login/reader thread. That let the reset race the reader's decode, and a queued
+        /// callback could still fire after the window was disposed. Polling the volatile
+        /// <see cref="GameClient.State"/> in the tick keeps every world mutation, including
+        /// <see cref="PacketDecoder.Reset"/> via Pump, on the UI thread and in frame order.
+        /// </remarks>
+        private void ApplyConnectionState(ConnectionState state)
         {
-            if (IsDisposed) return;
-
-            try
+            switch (state)
             {
-                BeginInvoke((MethodInvoker)(() =>
-                {
-                    switch (state)
+                case ConnectionState.Connected:
+                    _loginMode = false;
+                    _loginStatus = "";
+                    _world.AddChatMessage("Connected to " + _config.Host + ":" + _config.Port + ".", 2);
+                    break;
+
+                case ConnectionState.Failed:
+                    _loginStatus = _client.LastError ?? "Connection failed.";
+                    _loginMode = true;
+                    break;
+
+                case ConnectionState.Disconnected:
+                    if (!_loginMode)
                     {
-                        case ConnectionState.Connected:
-                            _loginMode = false;
-                            _loginStatus = "";
-                            PacketDecoder.Reset();
-                            _world.AddChatMessage("Connected to " + _config.Host + ":" + _config.Port + ".", 2);
-                            break;
-
-                        case ConnectionState.Failed:
-                            _loginStatus = _client.LastError ?? "Connection failed.";
-                            _loginMode = true;
-                            break;
-
-                        case ConnectionState.Disconnected:
-                            if (!_loginMode)
-                            {
-                                _world.AddChatMessage("Connection closed.", 3);
-                                _loginMode = true;
-                                _loginStatus = "Disconnected from the server.";
-                            }
-                            break;
+                        _world.AddChatMessage("Connection closed.", 3);
+                        _loginMode = true;
+                        _loginStatus = "Disconnected from the server.";
                     }
-                }));
-            }
-            catch (Exception)
-            {
-                // The window is going away.
+                    break;
             }
         }
 
@@ -162,6 +161,17 @@ namespace DartScape.Client
             _lastFrameSeconds = now;
 
             if (delta > 0.0001) Fps = Fps * 0.9 + (1.0 / delta) * 0.1;
+
+            ConnectionState state = _client.State;
+            if (state != _lastConnectionState)
+            {
+                _lastConnectionState = state;
+                ApplyConnectionState(state);
+            }
+
+            // Drain and decode inbound packets here, before advancing and rendering, so the
+            // world is only ever mutated on this thread. Bounded per call.
+            _client.Pump();
 
             // The local player is stepped by its own tick clock, and the same clock supplies the
             // interpolation fraction, so the two are always in phase. Deriving the fraction from
@@ -627,6 +637,9 @@ namespace DartScape.Client
             {
                 try { _timer.Stop(); } catch (Exception) { }
                 try { _timer.Dispose(); } catch (Exception) { }
+                // The sink is static and captures this window; without clearing it a closed
+                // window stays rooted forever.
+                try { PacketDecoder.SetChatSink(null); } catch (Exception) { }
                 try { _client.Disconnect(); } catch (Exception) { }
                 try { if (_framebuffer != null) _framebuffer.Dispose(); } catch (Exception) { }
                 try { if (_text != null) _text.Dispose(); } catch (Exception) { }

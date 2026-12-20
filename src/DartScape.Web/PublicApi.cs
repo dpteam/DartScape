@@ -18,17 +18,34 @@ namespace DartScape.Web
     /// <remarks>
     /// Nothing here exposes anything an anonymous visitor should not see: no addresses, no
     /// account identifiers, no session data. The player list is capped and contains only
-    /// what the status page renders.
+    /// what the status page renders. Every endpoint is read-only and answers 405 to
+    /// anything but GET/HEAD.
     /// </remarks>
     public static class PublicApi
     {
         private const int MaxPlayersListed = 50;
         private const int MaxEventsListed = 20;
+        private const int RecentLoginWindow = 100;
+
+        private static readonly string[] NoNews = new string[0];
+        private static readonly object NewsSync = new object();
+        private static string[] _newsItems;
+        private static DateTime _newsStampUtc = DateTime.MinValue;
+        private static long _newsLength = -1;
+        private static string _newsPath;
 
         /// <summary>Handles a public API request. Returns <c>false</c> when the path is unknown.</summary>
         public static bool Handle(World world, ServerConfig config, PlayerStore store,
-            HttpRequest request, HttpResponse response, string clientIp)
+            HttpRequest request, HttpResponse response, string clientIp,
+            Func<bool> relayOnline = null, Func<string> restartReason = null)
         {
+            if (!IsReadMethod(request.Method))
+            {
+                response.SetHeader("Allow", "GET, HEAD");
+                response.Error(405, "bad-request", "This endpoint is read-only; use GET.");
+                return true;
+            }
+
             string path = request.Path.ToLowerInvariant();
 
             switch (path)
@@ -38,7 +55,7 @@ namespace DartScape.Web
                     return true;
 
                 case "/api/status":
-                    Status(world, config, store, response);
+                    Status(world, config, store, response, relayOnline, restartReason);
                     return true;
 
                 case "/api/worlds":
@@ -58,6 +75,12 @@ namespace DartScape.Web
             }
         }
 
+        private static bool IsReadMethod(string method)
+        {
+            return string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void Health(World world, ServerConfig config, HttpResponse response)
         {
             var json = new JsonBuilder(200);
@@ -72,9 +95,20 @@ namespace DartScape.Web
             response.Json(json.ToString());
         }
 
-        private static void Status(World world, ServerConfig config, PlayerStore store, HttpResponse response)
+        private static void Status(World world, ServerConfig config, PlayerStore store, HttpResponse response,
+            Func<bool> relayOnline, Func<string> restartReason)
         {
             List<Player> online = world.OnlinePlayers();
+
+            bool relayUp;
+            try { relayUp = relayOnline != null ? relayOnline() : false; }
+            catch (Exception) { relayUp = false; }
+
+            string restart;
+            try { restart = restartReason != null ? restartReason() : null; }
+            catch (Exception) { restart = null; }
+
+            if (restart == null) restart = "unknown";
 
             var json = new JsonBuilder(4096);
 
@@ -104,9 +138,9 @@ namespace DartScape.Web
                 .Prop("gamePort", config.Port)
                 .Prop("webPort", config.WebPort)
                 .Prop("relayPort", config.RelayPort)
-                .Prop("relayOnline", config.RelayEnabled)
+                .Prop("relayOnline", relayUp)
                 .Prop("publicAddress", config.PublicHost)
-                .Prop("lastRestartReason", "clean start")
+                .Prop("lastRestartReason", restart)
                 .EndObject();
 
             // --- players -----------------------------------------------------
@@ -162,16 +196,19 @@ namespace DartScape.Web
 
             json.EndArray();
 
-            json.Prop("logins24h", CountLogins24h(world));
+            // The name says what the number is: count of login events in the rolling
+            // recent-events feed (at most 100 entries), not a 24-hour counter. A real
+            // 24-hour figure needs a counter in the world, not a sample of the feed.
+            json.Prop("recentLogins", CountRecentLogins(world));
             json.EndObject();
 
             response.Json(json.ToString());
         }
 
-        /// <summary>Counts "logged in" events in the rolling feed, as a rough activity figure.</summary>
-        private static int CountLogins24h(World world)
+        /// <summary>Counts login entries in the rolling event feed.</summary>
+        private static int CountRecentLogins(World world)
         {
-            World.WorldEvent[] events = world.RecentEvents(100);
+            World.WorldEvent[] events = world.RecentEvents(RecentLoginWindow);
             int count = 0;
 
             foreach (World.WorldEvent entry in events)
@@ -261,38 +298,265 @@ namespace DartScape.Web
             response.Json(json.ToString());
         }
 
+        // -- news -------------------------------------------------------------
+
         private static void News(ServerConfig config, HttpResponse response)
         {
+            string[] items = LoadNews(config);
+
             var json = new JsonBuilder(2048);
             json.BeginObject().Prop("ok", true).Name("items").BeginArray();
 
-            string path = config.Resolve(Path.Combine(config.DataDir, "news.json"));
-
-            if (File.Exists(path))
-            {
-                try
-                {
-                    string text = File.ReadAllText(path, Encoding.UTF8);
-
-                    // The file is a plain JSON array of objects; pass it through after
-                    // validating that it parses as an array so a broken file cannot inject
-                    // arbitrary content into the response.
-                    int start = text.IndexOf('[');
-                    int end = text.LastIndexOf(']');
-
-                    if (start >= 0 && end > start)
-                    {
-                        json.Raw(text.Substring(start, end - start + 1));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log.Warning("Web", "Could not read news: {0}", ex.Message);
-                }
-            }
+            for (int i = 0; i < items.Length; i++) json.Raw(items[i]);
 
             json.EndArray().EndObject();
             response.Json(json.ToString());
+        }
+
+        /// <summary>
+        /// Reads <c>data/news.json</c>, validating and sorting it, with a stat-based cache.
+        /// </summary>
+        /// <remarks>
+        /// The file used to be read on every request and its contents spliced between the
+        /// nearest brackets, so a malformed or non-array file produced broken JSON and a
+        /// valid file came out in whatever order it was written. Parsing once per file
+        /// change and ordering by <c>at</c> descending fixes both and stops a poll from
+        /// hitting the disk each time.
+        /// </remarks>
+        private static string[] LoadNews(ServerConfig config)
+        {
+            string path;
+            DateTime stamp;
+            long length;
+
+            try
+            {
+                path = config.Resolve(Path.Combine(config.DataDir, "news.json"));
+                var info = new FileInfo(path);
+                if (!info.Exists) return NoNews;
+
+                stamp = info.LastWriteTimeUtc;
+                length = info.Length;
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Web", "Could not stat news: {0}", ex.Message);
+                return NoNews;
+            }
+
+            lock (NewsSync)
+            {
+                if (_newsItems != null &&
+                    string.Equals(_newsPath, path, StringComparison.OrdinalIgnoreCase) &&
+                    _newsStampUtc == stamp &&
+                    _newsLength == length)
+                {
+                    return _newsItems;
+                }
+            }
+
+            string text;
+            try
+            {
+                text = File.ReadAllText(path, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("Web", "Could not read news: {0}", ex.Message);
+                return NoNews;
+            }
+
+            string[] parsed = ParseNews(text);
+
+            if (parsed.Length == 0 && text.Trim() != "[]")
+            {
+                Log.Warning("Web", "Ignoring malformed {0}: expected a JSON array of objects.", path);
+            }
+
+            lock (NewsSync)
+            {
+                _newsPath = path;
+                _newsStampUtc = stamp;
+                _newsLength = length;
+                _newsItems = parsed;
+            }
+
+            return parsed;
+        }
+
+        /// <summary>
+        /// Parses a JSON array of objects, newest first (by <c>at</c>).
+        /// Returns an empty array when <paramref name="text"/> is not a valid array.
+        /// </summary>
+        /// <remarks>
+        /// The items are passed through verbatim, so they are only accepted after the
+        /// scanner has verified that each one is a complete JSON object with proper
+        /// strings; anything else could close the array and inject fields into the
+        /// response. Ordering is by <c>at</c> descending with file order as tie-break.
+        /// </remarks>
+        public static string[] ParseNews(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return NoNews;
+
+            List<string> items;
+            if (!TrySplitArray(text, out items)) return NoNews;
+            if (items.Count == 0) return NoNews;
+
+            int count = items.Count;
+            var ats = new long[count];
+            var order = new int[count];
+
+            for (int i = 0; i < count; i++)
+            {
+                ats[i] = ReadAt(items[i]);
+                order[i] = i;
+            }
+
+            Array.Sort(order, (a, b) =>
+            {
+                int byTime = ats[b].CompareTo(ats[a]);
+                return byTime != 0 ? byTime : a.CompareTo(b);
+            });
+
+            var sorted = new string[count];
+            for (int i = 0; i < count; i++) sorted[i] = items[order[i]];
+            return sorted;
+        }
+
+        private static long ReadAt(string item)
+        {
+            string raw = JsonReader.GetString(item, "at", null);
+            long at;
+            return raw != null && long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out at)
+                ? at
+                : 0;
+        }
+
+        /// <summary>
+        /// Verifies that <paramref name="text"/> is a JSON array of objects and returns
+        /// each top-level object's raw source.
+        /// </summary>
+        private static bool TrySplitArray(string text, out List<string> items)
+        {
+            items = new List<string>();
+
+            int i = 0;
+            SkipWhitespace(text, ref i);
+
+            if (i >= text.Length || text[i] != '[') return false;
+            i++;
+
+            SkipWhitespace(text, ref i);
+
+            if (i < text.Length && text[i] == ']')
+            {
+                i++;
+                SkipWhitespace(text, ref i);
+                return i == text.Length;
+            }
+
+            while (true)
+            {
+                SkipWhitespace(text, ref i);
+                if (i >= text.Length || text[i] != '{') return false;
+
+                int start = i;
+                if (!SkipObject(text, ref i)) return false;
+
+                items.Add(text.Substring(start, i - start));
+
+                SkipWhitespace(text, ref i);
+                if (i >= text.Length) return false;
+
+                if (text[i] == ',')
+                {
+                    i++;
+                    continue;
+                }
+
+                if (text[i] == ']')
+                {
+                    i++;
+                    break;
+                }
+
+                return false;
+            }
+
+            SkipWhitespace(text, ref i);
+            return i == text.Length;
+        }
+
+        private static bool SkipObject(string text, ref int i)
+        {
+            if (i >= text.Length || text[i] != '{') return false;
+
+            int depth = 0;
+
+            while (i < text.Length)
+            {
+                char c = text[i];
+
+                if (c == '"')
+                {
+                    if (!SkipString(text, ref i)) return false;
+                    continue;
+                }
+
+                if (c < 0x20) return false;      // raw control characters are invalid in JSON
+
+                if (c == '{' || c == '[') depth++;
+                else if (c == '}' || c == ']')
+                {
+                    depth--;
+                    if (depth < 0) return false;
+                    if (depth == 0)
+                    {
+                        i++;
+                        return c == '}';
+                    }
+                }
+
+                i++;
+            }
+
+            return false;
+        }
+
+        private static bool SkipString(string text, ref int i)
+        {
+            i++;      // opening quote
+
+            while (i < text.Length)
+            {
+                char c = text[i];
+
+                if (c == '\\')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                if (c < 0x20) return false;
+
+                if (c == '"')
+                {
+                    i++;
+                    return true;
+                }
+
+                i++;
+            }
+
+            return false;
+        }
+
+        private static void SkipWhitespace(string text, ref int i)
+        {
+            while (i < text.Length && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n'))
+            {
+                i++;
+            }
         }
     }
 }

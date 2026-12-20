@@ -12,7 +12,7 @@ namespace DartScape.Game
     /// </summary>
     /// <remarks>
     /// Every value has a compiled-in default, so a missing or half-edited file can
-    /// never stop the server from starting вЂ” it just runs with defaults and logs what
+    /// never stop the server from starting — it just runs with defaults and logs what
     /// it did. That is the same policy the rest of the project follows: configuration
     /// is a convenience, not a dependency.
     /// </remarks>
@@ -101,8 +101,15 @@ namespace DartScape.Game
         /// <summary>Trust X-Forwarded-For from the proxy in front of us.</summary>
         public bool TrustProxyHeaders = true;
 
-        /// <summary>Addresses allowed to set forwarded headers.</summary>
-        public string[] TrustedProxies = new[] { "127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16" };
+        /// <summary>
+        /// Addresses allowed to set forwarded headers.
+        /// </summary>
+        /// <remarks>
+        /// Loopback only by default: the reverse proxy runs on the same host. Trusting
+        /// whole RFC1918 ranges let any LAN machine spoof X-Forwarded-For and bypass
+        /// address-based controls, so wider ranges have to be listed explicitly.
+        /// </remarks>
+        public string[] TrustedProxies = new[] { "127.0.0.1", "::1" };
 
         // -- [relay] ----------------------------------------------------------
 
@@ -263,20 +270,28 @@ namespace DartScape.Game
             return _ini == null ? fallback : _ini.GetString(key, fallback);
         }
 
-        /// <summary>All keys known to the config, in file order.</summary>
+        /// <summary>All keys known to the config, in file order. Never includes admin.token.</summary>
+        /// <remarks>
+        /// The admin config view iterates this list to show every key that is actually read
+        /// by <see cref="Apply"/>. Several parsed keys (backlog, timeouts, throttle, chat
+        /// length, trustedProxies, relay rate limit) were previously missing from the view.
+        /// </remarks>
         public IEnumerable<string> Keys
         {
             get
             {
                 return new[]
                 {
-                    "server.port", "server.bind", "server.name", "server.region", "server.members",
-                    "server.maxPlayers", "server.tickMs", "server.publicHost", "server.cacheDir",
-                    "server.dataDir", "server.keyFile", "server.revision", "server.allowRegistration",
-                    "server.startX", "server.startY", "server.startPlane", "server.experienceRate",
-                    "admin.port", "admin.privateOnly", "web.port", "web.trustProxyHeaders",
-                    "relay.port", "relay.enabled", "relay.maxTunnels", "logging.level",
-                    "logging.dir", "logging.console"
+                    "server.port", "server.bind", "server.backlog", "server.name", "server.region",
+                    "server.members", "server.maxPlayers", "server.tickMs", "server.idleTimeoutMs",
+                    "server.loginTimeoutMs", "server.loginThrottleMs", "server.maxChatLength",
+                    "server.publicHost", "server.cacheDir", "server.dataDir", "server.keyFile",
+                    "server.revision", "server.allowRegistration", "server.startX", "server.startY",
+                    "server.startPlane", "server.experienceRate",
+                    "admin.port", "admin.privateOnly",
+                    "web.port", "web.trustProxyHeaders", "web.trustedProxies",
+                    "relay.port", "relay.enabled", "relay.maxTunnels", "relay.rateLimit",
+                    "logging.level", "logging.dir", "logging.console"
                 };
             }
         }

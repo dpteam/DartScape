@@ -11,13 +11,17 @@
     <Reference Include="System" />
     <Reference Include="System.Core" />
     <Reference Include="System.Numerics" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DartScape.Core\DartScape.Core.csproj" />
     <ProjectReference Include="..\..\src\DartScape.Game\DartScape.Game.csproj" />
     <ProjectReference Include="..\..\src\DartScape.Web\DartScape.Web.csproj" />
+    <ProjectReference Include="..\..\src\DartScape.Server\DartScape.Server.csproj" />
     <ProjectReference Include="..\..\src\DartScape.Client\DartScape.Client.csproj" />
+    <ProjectReference Include="..\..\src\DartScape.Launcher\DartScape.Launcher.csproj" />
   </ItemGroup>
 
 </Project>

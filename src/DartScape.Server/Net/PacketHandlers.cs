@@ -23,6 +23,23 @@ namespace DartScape.Server.Net
     /// </remarks>
     public static class PacketHandlers
     {
+        /// <summary>
+        /// Longest walk request the server accepts, in Chebyshev tiles.
+        /// </summary>
+        /// <remarks>
+        /// The pathfinder and the client's local map both cover a 104x104 scene, whose usable
+        /// interior spans 102 tiles; a request up to 100 tiles can be covered by a single
+        /// window centred between the player and the destination, and ContinueWalk re-paths
+        /// across local windows as the player advances. This replaces the old 25-tile limit,
+        /// which was left over from when PathFinder truncated its per-tile list at 25 and made
+        /// the server reject a legitimate straight 30-tile click. The bound still keeps a
+        /// modified client from asking to walk across the world in one request.
+        /// </remarks>
+        private const int MaxWalkDistance = CollisionMap.Size - 4;
+
+        /// <summary>Range within which a client may ask to pick something up.</summary>
+        private const int PickupRange = 12;
+
         /// <summary>Dispatches one packet.</summary>
         public static void Handle(World world, Player player, int opcode, PacketBuffer buffer)
         {
@@ -186,24 +203,30 @@ namespace DartScape.Server.Net
             int destinationX = anchorX + lastDeltaX;
             int destinationY = anchorY + lastDeltaY;
 
-            // A single request may not exceed the longest path the original allows. Without this
-            // a modified client can ask to walk hundreds of tiles, which is a teleport with extra
-            // steps.
+            // A request may not reach further than one local map. The wire packet carries at
+            // most 25 corner waypoints (not 25 tiles), so a straight 30-tile click is valid
+            // and must not be refused; the bound is still meaningful for a single request.
             int dx = Math.Abs(destinationX - player.Position.X);
             int dy = Math.Abs(destinationY - player.Position.Y);
 
-            if (Math.Max(dx, dy) > PathFinder.MaxPathLength)
+            if (Math.Max(dx, dy) > MaxWalkDistance)
             {
                 Log.Debug("Packets", "{0} asked to walk {1} tiles; clamped.", player.Name, Math.Max(dx, dy));
                 ResyncClient(player);
                 return;
             }
 
+            // The newest click wins: a walk cancels any queued NPC or pickup action, which
+            // would otherwise fire later when the player happened to arrive at its old
+            // target after this unrelated walk.
+            player.ClearPending();
+
             player.RunEnabled = run == 1;
 
             // The server re-paths from its own collision map. The client's path only says where
             // the player wants to end up; it never decides how they get there.
-            player.WalkTo(new Position(destinationX, destinationY, player.Position.Plane), world.Paths);
+            Position destination = new Position(destinationX, destinationY, player.Position.Plane);
+            player.WalkTo(destination, world.PathFinderFor(player, destination));
 
             player.CombatTargetNpc = -1;
             player.CombatTargetPlayer = -1;
@@ -358,6 +381,7 @@ namespace DartScape.Server.Net
             if (!world.ConsumeItem(player, slot)) return;
 
             player.Hitpoints = Math.Min(player.MaxHitpoints, player.Hitpoints + heal);
+            world.SendSkillUpdate(player, Skills.Hitpoints);
             world.PlayAnimation(player, 829);
             world.SendMessage(player, "You eat the " + def.Name + ".");
         }
@@ -390,30 +414,45 @@ namespace DartScape.Server.Net
 
         private static void HandlePickup(World world, Player player, PacketBuffer buffer)
         {
+            if (player.IsDead) return;
+
             int itemId = buffer.ReadUnsignedShort();
             int y = buffer.ReadUnsignedShortA();
             int x = buffer.ReadUnsignedShortA();
 
             Position target = new Position(x, y, player.Position.Plane);
 
-            // Picking something up means standing on its tile, so a click from a distance has
-            // to walk first. Queueing the pickup rather than refusing it is what makes a single
-            // click work, which is how the game behaves.
-            if (!player.Position.Equals(target))
+            // Bound the request before doing anything with the coordinates; a modified
+            // client must not be able to make the server path anywhere in the world.
+            if (!player.Position.IsWithin(target, PickupRange)) return;
+
+            // Picking up on the current tile is a new click, so it replaces any queued action
+            // even when there is nothing of that type on the tile; PickupGroundItem itself
+            // checks the item is there.
+            if (player.Position.Equals(target))
             {
                 player.ClearPending();
-                player.Pending = new PendingAction
-                {
-                    Kind = PendingActionKind.GroundItem,
-                    ItemId = itemId,
-                    Target = target
-                };
-
-                player.WalkTo(target, world.Paths);
+                world.PickupGroundItem(player, target, itemId);
                 return;
             }
 
-            world.PickupGroundItem(player, target, itemId);
+            // From a distance, verify the item is really there before queueing the walk-then-
+            // pickup action. Otherwise a client could path to arbitrary tiles by naming a
+            // pickup that does not exist.
+            if (!world.HasPickupableItem(player, target, itemId)) return;
+
+            // Picking something up means standing on its tile, so a click from a distance has
+            // to walk first. Queueing the pickup rather than refusing it is what makes a single
+            // click work, which is how the game behaves.
+            player.ClearPending();
+            player.Pending = new PendingAction
+            {
+                Kind = PendingActionKind.GroundItem,
+                ItemId = itemId,
+                Target = target
+            };
+
+            player.WalkTo(target, world.PathFinderFor(player, target));
         }
 
         private static void HandleItemOnItem(World world, Player player, PacketBuffer buffer)
@@ -519,7 +558,10 @@ namespace DartScape.Server.Net
                     Target = npc.Position
                 };
 
-                player.WalkTo(npc.Position, world.Paths);
+                // Stop beside the footprint instead of on the NPC's own tile; the reach test
+                // and the pathfinder goal must agree.
+                int size = Math.Max(1, npc.Size);
+                player.WalkToAdjacent(npc.Position, size, size, world.PathFinderFor(player, npc.Position));
                 player.CombatTargetNpc = -1;
                 return;
             }
@@ -572,13 +614,17 @@ namespace DartScape.Server.Net
                 Player target = world.PlayerAt(index);
                 if (target != null && target.Online)
                 {
-                    player.WalkTo(target.Position, world.Paths);
+                    player.WalkTo(target.Position, world.PathFinderFor(player, target.Position));
                     return;
                 }
             }
 
             Npc npc = world.NpcAt(index);
-            if (npc != null) player.WalkTo(npc.Position, world.Paths);
+            if (npc != null)
+            {
+                int size = Math.Max(1, npc.Size);
+                player.WalkToAdjacent(npc.Position, size, size, world.PathFinderFor(player, npc.Position));
+            }
         }
     }
 }
