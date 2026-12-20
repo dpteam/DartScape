@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using DartScape.Game;
 
 namespace DartScape.Client.Rendering
@@ -17,6 +18,25 @@ namespace DartScape.Client.Rendering
         Wall
     }
 
+    /// <summary>One wall object placed on a tile: its config type and face.</summary>
+    /// <remarks>
+    /// A tile can carry more than one wall (for example a straight wall and a diagonal
+    /// piece, or two straight walls meeting at a corner), and each one has its own edge or
+    /// diagonal in collision. Keeping them as a list instead of collapsing to one prop is
+    /// what keeps the drawn walls in step with <c>CollisionMap.MarkWall</c>.
+    /// </remarks>
+    public struct WallPiece
+    {
+        /// <summary>Config type: 0 = straight, 1 or 3 = diagonal, 2 = two-sided.</summary>
+        public int Type;
+
+        /// <summary>Face, 0..3.</summary>
+        public int Rotation;
+
+        /// <summary>True when the object definition blocks movement (same test as collision).</summary>
+        public bool Solid;
+    }
+
     /// <summary>One piece of scenery, as the renderer needs it.</summary>
     public struct PropInfo
     {
@@ -30,6 +50,16 @@ namespace DartScape.Client.Rendering
 
         /// <summary>Footprint depth, in tiles.</summary>
         public int SizeY;
+
+        /// <summary>Config type of the first prop (for walls 0..3; 0 otherwise).</summary>
+        public int ObjectType;
+
+        /// <summary>
+        /// Every wall placed on the tile (types 0..3), or <c>null</c> when there are none.
+        /// Populated regardless of which prop won the tree/rock priority, so callers can
+        /// still see all walls that collision marked on the tile.
+        /// </summary>
+        public List<WallPiece> Walls;
     }
 
     /// <summary>
@@ -277,12 +307,14 @@ namespace DartScape.Client.Rendering
                 return false;
             }
 
-            System.Collections.Generic.List<Core.Cache.LandscapeObject> objects = Map.ObjectsAt(x, y);
+            List<Core.Cache.LandscapeObject> objects = Map.ObjectsAt(x, y);
             if (objects == null) return false;
 
             PropKind best = PropKind.None;
             int bestRotation = 0;
+            int bestObjectType = 0;
             int bestSizeX = 1, bestSizeY = 1;
+            List<WallPiece> walls = null;
 
             for (int i = 0; i < objects.Count; i++)
             {
@@ -290,18 +322,32 @@ namespace DartScape.Client.Rendering
                 if (placed.Plane != 0) continue;
 
                 PropKind kind = Classify(placed);
+                if (kind == PropKind.None) continue;
+
+                Core.Cache.ObjectDefinition definition = Map.Objects.Get(placed.Id);
+
+                if (kind == PropKind.Wall)
+                {
+                    if (walls == null) walls = new List<WallPiece>(2);
+                    walls.Add(new WallPiece
+                    {
+                        Type = placed.Type,
+                        Rotation = placed.Rotation,
+                        Solid = definition == null || definition.Solid
+                    });
+                }
 
                 // Trees and rocks beat walls, because a tree's canopy covers the wall behind
                 // it. Within the same kind the first placement wins, which is the cache's own
-                // ordering.
-                if (kind == PropKind.None) continue;
-                if (best != PropKind.None && kind != PropKind.Tree && kind != PropKind.Rock) continue;
+                // ordering. Walls are still all collected above so none is lost when a tile
+                // carries several of them.
                 if (best == PropKind.Tree || best == PropKind.Rock) continue;
+                if (kind != PropKind.Tree && kind != PropKind.Rock && best != PropKind.None) continue;
 
                 best = kind;
                 bestRotation = placed.Rotation;
+                bestObjectType = placed.Type;
 
-                Core.Cache.ObjectDefinition definition = Map.Objects.Get(placed.Id);
                 if (definition != null)
                 {
                     bestSizeX = definition.SizeX;
@@ -313,8 +359,10 @@ namespace DartScape.Client.Rendering
 
             prop.Kind = best;
             prop.Rotation = bestRotation;
+            prop.ObjectType = bestObjectType;
             prop.SizeX = bestSizeX;
             prop.SizeY = bestSizeY;
+            prop.Walls = walls;
             return true;
         }
 

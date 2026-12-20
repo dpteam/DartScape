@@ -39,6 +39,9 @@ namespace DartScape.Client
         public bool Skulled;
         public bool AppearanceReceived;
 
+        /// <summary>Screen-facing the renderer last drew this player with (+1 right, -1 left).</summary>
+        public int VisualFacing = 1;
+
         public bool IsLocal;
     }
 
@@ -93,6 +96,9 @@ namespace DartScape.Client
         public int MaxHitpoints;
         public string OverheadText;
         public long OverheadUntilMs;
+
+        /// <summary>Screen-facing the renderer last drew this NPC with (+1 right, -1 left).</summary>
+        public int VisualFacing = 1;
     }
 
     /// <summary>A stack of items on the ground.</summary>
@@ -188,11 +194,58 @@ namespace DartScape.Client
         /// <summary>Length of one movement tick, matching the server.</summary>
         public const int TickMs = 600;
 
+        /// <summary>Length of a running step: two tiles per server tick.</summary>
+        public const int RunTickMs = 300;
+
+        /// <summary>Full run energy, stored in hundredths of a percent.</summary>
+        public const int RunEnergyMax = 10000;
+
+        /// <summary>Energy spent per step while running, matching the server.</summary>
+        public const int RunStepCost = 100;
+
+        /// <summary>How often run energy regenerates, in milliseconds (six server ticks).</summary>
+        public const int RunRegenMs = TickMs * 6;
+
+        /// <summary>Energy recovered per regeneration period.</summary>
+        public const int RunRegenAmount = 100;
+
+        /// <summary>Corrections up to this many tiles glide instead of snapping.</summary>
+        public const double MaxGlideTiles = 3.0;
+
+        /// <summary>How long a small server correction takes to glide into place.</summary>
+        public const int GlideMs = 160;
+
         /// <summary>Tiles queued for the local player, in order.</summary>
         public readonly List<Position> LocalPath = new List<Position>();
 
         private long _stepStartedMs;
         private bool _stepping;
+        private int _stepIntervalMs = TickMs;
+
+        // Run energy is mirrored locally because the server never sends it: both sides spend
+        // 100 per step and recover 100 every six ticks, so the two stay in step as long as the
+        // client only runs when the server does.
+        private long _energyClockMs;
+        private long _energyAccumMs;
+        private bool _energyClockReady;
+
+        // A small correction is rendered as a decaying offset rather than a jump; the
+        // authoritative position is already applied and everything that reads it (camera,
+        // rendering, reachability) sees the offset through MySmoothX / MySmoothY.
+        private bool _gliding;
+        private double _glideFromX;
+        private double _glideFromY;
+        private long _glideStartedMs;
+        private double _glideX;
+        private double _glideY;
+
+        /// <summary>
+        /// Length of the current step: 300 ms while running with energy, otherwise 600 ms.
+        /// </summary>
+        public int StepIntervalMs
+        {
+            get { return RunEnabled && RunEnergy > 0 ? RunTickMs : TickMs; }
+        }
 
         /// <summary>
         /// How far through the current step we are, in 0..1.
@@ -268,6 +321,10 @@ namespace DartScape.Client
 
             LocalPath.AddRange(path);
 
+            // Walking overrides any turn-to-target a recent interaction asked for.
+            FaceTargetX = int.MinValue;
+            FaceTargetY = int.MinValue;
+
             // If we were already walking, keep the current step's phase so a second click does
             // not reset the animation mid-stride. Otherwise take the first step immediately:
             // waiting up to 600 ms before moving makes every click feel ignored.
@@ -276,8 +333,19 @@ namespace DartScape.Client
                 _stepStartedMs = nowMs;
                 _stepping = true;
                 _fraction = 0.0;
+                _stepIntervalMs = StepIntervalMs;
                 StepLocal();
             }
+        }
+
+        /// <summary>
+        /// Drops queued tiles beyond <paramref name="keep"/> without interrupting the step in
+        /// progress. Releasing a held mouse button uses this to stop on arrival at the next tile.
+        /// </summary>
+        public void TrimLocalPath(int keep)
+        {
+            if (keep < 0) keep = 0;
+            if (LocalPath.Count > keep) LocalPath.RemoveRange(keep, LocalPath.Count - keep);
         }
 
         /// <summary>
@@ -289,6 +357,9 @@ namespace DartScape.Client
         /// </returns>
         public double AdvanceLocal(long nowMs)
         {
+            AdvanceEnergy(nowMs);
+            AdvanceGlide(nowMs);
+
             if (!_stepping)
             {
                 _fraction = 1.0;
@@ -299,9 +370,9 @@ namespace DartScape.Client
             // through their path, so the loop is bounded.
             int guard = 0;
 
-            while (_stepping && nowMs - _stepStartedMs >= TickMs && guard++ < 4)
+            while (_stepping && nowMs - _stepStartedMs >= _stepIntervalMs && guard++ < 4)
             {
-                _stepStartedMs += TickMs;
+                _stepStartedMs += _stepIntervalMs;
                 StepLocal();
             }
 
@@ -311,7 +382,7 @@ namespace DartScape.Client
                 return 1.0;
             }
 
-            double fraction = (double)(nowMs - _stepStartedMs) / TickMs;
+            double fraction = (double)(nowMs - _stepStartedMs) / _stepIntervalMs;
 
             if (fraction < 0) fraction = 0;
             if (fraction > 1) fraction = 1;
@@ -319,6 +390,97 @@ namespace DartScape.Client
             _fraction = fraction;
 
             return fraction;
+        }
+
+        /// <summary>
+        /// Mirrors the server's run-energy regeneration: 100 every six ticks while below full.
+        /// </summary>
+        private void AdvanceEnergy(long nowMs)
+        {
+            if (!_energyClockReady)
+            {
+                _energyClockReady = true;
+                _energyClockMs = nowMs;
+                return;
+            }
+
+            long dt = nowMs - _energyClockMs;
+            _energyClockMs = nowMs;
+
+            if (dt <= 0) return;
+
+            // A stall must not hand out a burst of regeneration in one frame.
+            if (dt > 1000) dt = 1000;
+
+            _energyAccumMs += dt;
+
+            while (_energyAccumMs >= RunRegenMs)
+            {
+                _energyAccumMs -= RunRegenMs;
+
+                if (RunEnergy < RunEnergyMax)
+                {
+                    RunEnergy = Math.Min(RunEnergyMax, RunEnergy + RunRegenAmount);
+                }
+            }
+        }
+
+        /// <summary>Decays the visual offset of a small server correction.</summary>
+        private void AdvanceGlide(long nowMs)
+        {
+            if (!_gliding) return;
+
+            long elapsed = nowMs - _glideStartedMs;
+
+            if (elapsed <= 0)
+            {
+                _glideX = _glideFromX;
+                _glideY = _glideFromY;
+                return;
+            }
+
+            if (elapsed >= GlideMs)
+            {
+                _gliding = false;
+                _glideX = 0;
+                _glideY = 0;
+                return;
+            }
+
+            double t = (double)elapsed / GlideMs;
+
+            // Smoothstep from 1 to 0: starts and ends with no velocity, so the correction has
+            // no visible kink at either end.
+            double remaining = 1.0 - (t * t * (3.0 - 2.0 * t));
+
+            _glideX = _glideFromX * remaining;
+            _glideY = _glideFromY * remaining;
+        }
+
+        /// <summary>
+        /// Starts a glide from the current rendered position to a corrected tile, or drops the
+        /// offset when the move is too large to disguise (a teleport must read as a teleport).
+        /// </summary>
+        private void BeginGlide(double fromX, double fromY, int toX, int toY, long nowMs)
+        {
+            double dx = fromX - toX;
+            double dy = fromY - toY;
+            double distance = Math.Max(Math.Abs(dx), Math.Abs(dy));
+
+            if (distance <= 0.001 || distance > MaxGlideTiles)
+            {
+                _gliding = false;
+                _glideX = 0;
+                _glideY = 0;
+                return;
+            }
+
+            _gliding = true;
+            _glideFromX = dx;
+            _glideFromY = dy;
+            _glideX = dx;
+            _glideY = dy;
+            _glideStartedMs = nowMs;
         }
 
         /// <summary>Takes one tile of the local path.</summary>
@@ -354,6 +516,12 @@ namespace DartScape.Client
 
             MyX = next.X;
             MyY = next.Y;
+
+            // The server spends energy for every step taken while run is requested, even the
+            // step that empties the bar.
+            if (RunEnabled) RunEnergy = Math.Max(0, RunEnergy - RunStepCost);
+
+            _stepIntervalMs = StepIntervalMs;
         }
 
         /// <summary>
@@ -367,6 +535,12 @@ namespace DartScape.Client
         /// </remarks>
         public void ForceLocalPosition(int x, int y, int plane)
         {
+            ClientPlayer me = Me;
+
+            double fromX = MySmoothX;
+            double fromY = MySmoothY;
+            int oldPlane = me != null ? me.Plane : plane;
+
             MyX = x;
             MyY = y;
             MyPlane = plane;
@@ -375,7 +549,6 @@ namespace DartScape.Client
             _serverY = y;
             _serverKnown = true;
 
-            ClientPlayer me = Me;
             if (me != null)
             {
                 me.X = x;
@@ -388,12 +561,47 @@ namespace DartScape.Client
             LocalPath.Clear();
             _stepping = false;
             _fraction = 1.0;
+
+            if (oldPlane == plane) BeginGlide(fromX, fromY, x, y, DartScape.Core.TimeUtil.MonotonicMs());
+            else
+            {
+                _gliding = false;
+                _glideX = 0;
+                _glideY = 0;
+            }
         }
 
         /// <summary>True while the local player is walking.</summary>
         public bool IsLocalWalking
         {
             get { return _stepping; }
+        }
+
+        /// <summary>
+        /// World tile the local player should turn to face while standing still, or
+        /// <see cref="int.MinValue"/> when there is no such target.
+        /// </summary>
+        /// <remarks>
+        /// Set when a click starts an interaction so the character visibly faces what they are
+        /// talking to, attacking or picking up; cleared as soon as walking starts again.
+        /// </remarks>
+        public int FaceTargetX = int.MinValue;
+
+        /// <summary>Y of the tile in <see cref="FaceTargetX"/>.</summary>
+        public int FaceTargetY = int.MinValue;
+
+        /// <summary>Asks the local player to face a world tile while idle.</summary>
+        public void FaceTowards(int x, int y)
+        {
+            FaceTargetX = x;
+            FaceTargetY = y;
+        }
+
+        /// <summary>Drops any pending face target.</summary>
+        public void ClearFaceTarget()
+        {
+            FaceTargetX = int.MinValue;
+            FaceTargetY = int.MinValue;
         }
 
         /// <summary>How far through the current step the local player is, in 0..1.</summary>
@@ -468,6 +676,10 @@ namespace DartScape.Client
             // disagreement: a blocked step, a teleport, or a region change.
             if (dx <= 2 && dy <= 2 && serverPlane == me.Plane) return false;
 
+            double fromX = MySmoothX;
+            double fromY = MySmoothY;
+            int oldPlane = me.Plane;
+
             me.LastX = serverX;
             me.LastY = serverY;
             me.X = serverX;
@@ -485,6 +697,17 @@ namespace DartScape.Client
             LocalPath.Clear();
             _stepping = false;
             _fraction = 1.0;
+
+            if (oldPlane == serverPlane)
+            {
+                BeginGlide(fromX, fromY, serverX, serverY, DartScape.Core.TimeUtil.MonotonicMs());
+            }
+            else
+            {
+                _gliding = false;
+                _glideX = 0;
+                _glideY = 0;
+            }
 
             return true;
         }
@@ -514,7 +737,7 @@ namespace DartScape.Client
 
                 double f = _fraction;
 
-                return me.LastX + (me.X - me.LastX) * f;
+                return me.LastX + (me.X - me.LastX) * f + _glideX;
             }
         }
 
@@ -528,7 +751,7 @@ namespace DartScape.Client
 
                 double f = _fraction;
 
-                return me.LastY + (me.Y - me.LastY) * f;
+                return me.LastY + (me.Y - me.LastY) * f + _glideY;
             }
         }
 
@@ -538,6 +761,23 @@ namespace DartScape.Client
         /// this one value so they can never disagree about which way the world faces.
         /// </summary>
         public double CameraAngle;
+
+        /// <summary>
+        /// True when <see cref="CameraX"/> and <see cref="CameraY"/> are the camera position
+        /// instead of the player's own smooth position.
+        /// </summary>
+        /// <remarks>
+        /// Defaults to false so a world without a window (the screenshot fixture, tests) still
+        /// centres on the player. The game window turns it on once its camera controller has
+        /// a focus point, which is what carries the look-ahead lead.
+        /// </remarks>
+        public bool CameraFollow;
+
+        /// <summary>Camera focus x, in tiles, when <see cref="CameraFollow"/> is set.</summary>
+        public double CameraX;
+
+        /// <summary>Camera focus y, in tiles, when <see cref="CameraFollow"/> is set.</summary>
+        public double CameraY;
 
         /// <summary>Zoom factor: 1.0 is 100%. Clamped to <see cref="MinZoom"/>..<see cref="MaxZoom"/>.</summary>
         public double CameraZoom = 1.0;
@@ -619,6 +859,18 @@ namespace DartScape.Client
             OpenInterface = -1;
             SelectedSlot = -1;
             for (int i = 0; i < Inventory.Length; i++) Inventory[i] = new ItemSlot();
+
+            LocalPath.Clear();
+            _stepping = false;
+            _fraction = 1.0;
+            _gliding = false;
+            _glideX = 0;
+            _glideY = 0;
+            _energyAccumMs = 0;
+            _energyClockReady = false;
+            RunEnergy = RunEnergyMax;
+            RunEnabled = false;
+            ClearFaceTarget();
         }
 
         /// <summary>Finds the nearest ground item to a world tile.</summary>

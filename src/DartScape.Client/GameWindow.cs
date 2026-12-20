@@ -2,15 +2,16 @@
 using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
+using DartScape.Client.Controls;
 using DartScape.Client.Net;
 using DartScape.Client.Rendering;
 using DartScape.Core.Diagnostics;
-
+using DartScape.Game;
 
 namespace DartScape.Client
 {
     /// <summary>
-    /// The game window: owns the framebuffer, the render loop and all input.
+    /// The game window: owns the framebuffer, the render loop and the input plumbing.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -25,11 +26,12 @@ namespace DartScape.Client
     /// resizing can never break the interface.
     /// </para>
     /// <para>
-    /// Controls follow the original where it has an answer: left click takes the default
-    /// action on whatever the cursor is over, right click opens the list of all actions on
-    /// that thing ("Walk here" included), and clicking the minimap walks there. On top of
-    /// that the camera turns continuously with Q/E or a middle-button drag, zooms with the
-    /// wheel, and WASD or the arrow keys walk relative to the screen.
+    /// The behaviour itself lives in the controllers under <c>Controls/</c>:
+    /// <see cref="CameraController"/> owns rotation, zoom, follow and look-ahead;
+    /// <see cref="MovementController"/> turns keys and the held mouse button into walk
+    /// requests; <see cref="InteractionController"/> owns hover, cursor, menu and markers.
+    /// This class only routes WinForms events to them and draws the frame they describe, so
+    /// every piece of behaviour is testable without creating a window.
     /// </para>
     /// </remarks>
     public sealed class GameWindow : Form
@@ -48,6 +50,11 @@ namespace DartScape.Client
         private FontRenderer _text;
         private WorldRenderer _worldRenderer;
         private Hud _hud;
+
+        private readonly CameraController _camera = new CameraController();
+        private readonly MovementController _movement;
+        private readonly InteractionController _interaction;
+        private bool _cameraAttached;
 
         private readonly Timer _timer;
         private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
@@ -68,14 +75,17 @@ namespace DartScape.Client
         // -- pointer & held keys ---------------------------------------------
         private readonly HashSet<Keys> _heldKeys = new HashSet<Keys>();
         private Point _mouseCanvas;
+        private bool _mouseInside;
         private bool _middleDragging;
+        private bool _middleDragged;
         private int _lastMiddleX;
-        private long _lastKeyStepMs;
+        private bool _cameraKeysTurning;
 
-        // -- hover, context menu and pause ------------------------------------
-        private string _hoverAction;
-        private List<MenuEntry> _menuEntries;
-        private ContextMenuGeometry _menuGeometry;
+        // -- camera velocity sampling -----------------------------------------
+        private double _prevSmoothX;
+        private double _prevSmoothY;
+
+        // -- pause ------------------------------------------------------------
         private bool _pauseOpen;
 
         /// <summary>Latest frames-per-second measurement.</summary>
@@ -109,6 +119,9 @@ namespace DartScape.Client
 
             _client = new GameClient(config, _world);
 
+            _movement = new MovementController(_world, WalkTo);
+            _interaction = new InteractionController(_world, CanReach);
+
             // Decoding now happens on the UI thread (see GameClient.Pump), so this sink is
             // only invoked from the UI thread too.
             PacketDecoder.SetChatSink((name, message, rights) =>
@@ -132,7 +145,18 @@ namespace DartScape.Client
             MouseUp += OnMouseUp;
             MouseWheel += OnMouseWheel;
             MouseLeave += OnMouseLeave;
+            MouseEnter += (s, e) => _mouseInside = true;
             Resize += (s, e) => Invalidate();
+        }
+
+        private bool WalkTo(int worldX, int worldY)
+        {
+            return _client.WalkTo(worldX, worldY);
+        }
+
+        private bool CanReach(int worldX, int worldY)
+        {
+            return _client.CanReach(worldX, worldY);
         }
 
         /// <summary>
@@ -152,15 +176,19 @@ namespace DartScape.Client
                 case ConnectionState.Connected:
                     _loginMode = false;
                     _pauseOpen = false;
-                    _menuEntries = null;
                     _loginStatus = "";
+                    _interaction.CloseMenu();
+                    _interaction.ClearMarker();
+                    _interaction.ClearHover();
+                    _cameraAttached = false;
                     _world.AddChatMessage("Connected to " + _config.Host + ":" + _config.Port + ".", 2);
-                    _world.AddChatMessage("WASD/arrows or click to walk. Q/E rotate, right-click menu, Esc options.", 2);
+                    _world.AddChatMessage("WASD/arrows or click to walk. Q/E turn, R run, right-click menu, Esc options.", 2);
                     break;
 
                 case ConnectionState.Failed:
                     _loginStatus = _client.LastError ?? "Connection failed.";
                     _loginMode = true;
+                    _cameraAttached = false;
                     break;
 
                 case ConnectionState.Disconnected:
@@ -172,9 +200,11 @@ namespace DartScape.Client
                     }
 
                     _pauseOpen = false;
-                    _menuEntries = null;
-                    _hoverAction = null;
+                    _interaction.CloseMenu();
+                    _interaction.ClearHover();
+                    _interaction.ClearMarker();
                     ClearHeldControls();
+                    _cameraAttached = false;
                     break;
             }
         }
@@ -203,19 +233,22 @@ namespace DartScape.Client
             long nowMs = DartScape.Core.TimeUtil.MonotonicMs();
 
             // The local player is stepped by its own tick clock, and the same clock supplies the
-            // interpolation fraction, so the two are always in phase. Deriving the fraction from
-            // a free-running wall clock instead (which is what this used to do) makes the
-            // player appear to stutter: the render phase drifts against the tick that moved
-            // them, so a step sometimes renders backwards for a frame.
+            // interpolation fraction, so the two are always in phase.
             double interpolation = _world.AdvanceLocal(nowMs);
 
             UpdateHeldControls(delta, nowMs);
+            UpdateCamera(delta);
 
             Render(interpolation);
+
+            // The held cursor tile is read from the projection that was just drawn, so drag
+            // steering follows exactly what is on screen after any rotation or zoom.
+            UpdateHoldTarget();
 
             // Hover and the context menu use the projection and hit rectangles the frame that
             // was just drawn produced, so what is highlighted is exactly what the pixels show.
             UpdateHover();
+            UpdateCursor();
 
             // Present on this tick rather than leaving it to the message loop. Invalidate alone
             // only queues a paint, and WM_PAINT is dispatched when the queue goes idle, so under
@@ -238,14 +271,15 @@ namespace DartScape.Client
 
             _framebuffer.FillRect(0, 0, CanvasWidth, CanvasHeight, Framebuffer.Rgb(20, 26, 20));
 
-            _worldRenderer.Draw(_framebuffer, _world, 0, 0, viewWidth, viewHeight, interpolation);
+            WorldOverlay overlay = _interaction.BuildOverlay(DartScape.Core.TimeUtil.MonotonicMs());
+            _worldRenderer.Draw(_framebuffer, _world, 0, 0, viewWidth, viewHeight, interpolation, overlay);
 
             // Minimap tucked into the top-right corner of the world view, below the status bar.
             LoginRect minimap = Hud.MinimapBounds(viewWidth);
             _worldRenderer.DrawMinimap(_framebuffer, _world, minimap.X, minimap.Y, minimap.Width);
 
             string status = _chatMode ? "Chat: " + _chatText + "_" : null;
-            string action = _chatMode ? null : _hoverAction;
+            string action = _chatMode || _pauseOpen ? null : _interaction.HoverAction;
 
             _hud.Draw(_framebuffer, _world, CanvasWidth, CanvasHeight, status, action);
 
@@ -260,9 +294,10 @@ namespace DartScape.Client
             {
                 _hud.DrawPause(_framebuffer, CanvasWidth, CanvasHeight);
             }
-            else if (_menuEntries != null)
+            else if (_interaction.MenuOpen)
             {
-                _hud.DrawContextMenu(_framebuffer, _menuEntries, _menuGeometry, _mouseCanvas.X, _mouseCanvas.Y);
+                _hud.DrawContextMenu(_framebuffer, _interaction.Menu, _interaction.MenuGeometry,
+                    _mouseCanvas.X, _mouseCanvas.Y);
             }
         }
 
@@ -291,6 +326,10 @@ namespace DartScape.Client
 
         // -- held controls (camera, keyboard walk) ----------------------------
 
+        /// <summary>
+        /// True for the keys that walk or turn while held, so they survive chat, pause, menu
+        /// and focus-loss without ever getting stuck in the held set.
+        /// </summary>
         private static bool IsMovementOrCameraKey(Keys key)
         {
             switch (key)
@@ -316,21 +355,31 @@ namespace DartScape.Client
         {
             _heldKeys.Clear();
             _middleDragging = false;
+            _middleDragged = false;
+
+            if (_cameraKeysTurning)
+            {
+                _cameraKeysTurning = false;
+                _camera.EndTurn();
+            }
+
+            if (_movement != null) _movement.Cancel();
+            if (_movement != null) _movement.SetShift(false);
         }
 
         private void ToggleRun()
         {
-            _world.RunEnabled = !_world.RunEnabled;
-            _world.AddChatMessage("Run mode " + (_world.RunEnabled ? "on" : "off") + ".", 2);
+            _movement.ToggleRun();
+            _world.AddChatMessage("Run mode " + (_movement.RunToggle ? "on" : "off") + ".", 2);
         }
 
         /// <summary>
-        /// Applies held-key state: Q/E turn the camera, WASD/arrows take a step relative to
-        /// what is on screen.
+        /// Applies held-key state: Q/E turn the camera, WASD/arrows walk relative to what is
+        /// on screen, Shift runs while held.
         /// </summary>
         private void UpdateHeldControls(double deltaSeconds, long nowMs)
         {
-            if (_loginMode || _pauseOpen || _chatMode || _menuEntries != null) return;
+            if (_loginMode || _pauseOpen || _chatMode || _interaction.MenuOpen) return;
 
             double dt = deltaSeconds;
             if (dt < 0) dt = 0;
@@ -342,36 +391,80 @@ namespace DartScape.Client
 
             if (turn != 0)
             {
-                _world.CameraAngle = WorldInteraction.WrapAngle(
-                    _world.CameraAngle + turn * WorldInteraction.CameraRotateSpeed * dt);
+                _cameraKeysTurning = true;
+                _camera.Turn(turn * CameraController.TurnSpeed * dt);
             }
-
-            int screenDx = 0;
-            int screenDy = 0;
-            if (_heldKeys.Contains(Keys.A) || _heldKeys.Contains(Keys.Left)) screenDx -= 1;
-            if (_heldKeys.Contains(Keys.D) || _heldKeys.Contains(Keys.Right)) screenDx += 1;
-            if (_heldKeys.Contains(Keys.W) || _heldKeys.Contains(Keys.Up)) screenDy -= 1;
-            if (_heldKeys.Contains(Keys.S) || _heldKeys.Contains(Keys.Down)) screenDy += 1;
-
-            if (screenDx == 0 && screenDy == 0) return;
-
-            ClientPlayer me = _world.Me;
-            if (me == null) return;
-
-            // Queue the next tile only once the current step is past halfway. That keeps
-            // the path continuous while a tap stops after the step already being taken, and
-            // it caps walk requests at roughly one per movement tick rather than per frame.
-            if (_world.IsLocalWalking && _world.StepFraction < 0.5) return;
-            if (nowMs - _lastKeyStepMs < 250) return;
-
-            int worldDx, worldDy;
-            if (!WorldInteraction.TryScreenStep(_world.CameraAngle, screenDx, screenDy, out worldDx, out worldDy))
+            else if (_cameraKeysTurning)
             {
-                return;
+                // Letting go of Q/E is what picks the nearest 45 degree detent.
+                _cameraKeysTurning = false;
+                _camera.EndTurn();
             }
 
-            _lastKeyStepMs = nowMs;
-            _client.WalkTo(me.X + worldDx, me.Y + worldDy);
+            bool up = _heldKeys.Contains(Keys.W) || _heldKeys.Contains(Keys.Up);
+            bool down = _heldKeys.Contains(Keys.S) || _heldKeys.Contains(Keys.Down);
+            bool left = _heldKeys.Contains(Keys.A) || _heldKeys.Contains(Keys.Left);
+            bool right = _heldKeys.Contains(Keys.D) || _heldKeys.Contains(Keys.Right);
+
+            _movement.SetKeys(up, down, left, right, nowMs);
+            _movement.Update(nowMs);
+        }
+
+        /// <summary>
+        /// Advances the camera controller, computes the player's velocity for look-ahead and
+        /// mirrors the smoothed camera values into the world the renderer reads.
+        /// </summary>
+        private void UpdateCamera(double deltaSeconds)
+        {
+            double px = _world.MySmoothX;
+            double py = _world.MySmoothY;
+
+            if (!_cameraAttached)
+            {
+                if (_world.Me == null) return;
+
+                _camera.Reset(_world.CameraAngle, _world.CameraZoom, px, py);
+                _cameraAttached = true;
+                _prevSmoothX = px;
+                _prevSmoothY = py;
+            }
+
+            double dt = deltaSeconds;
+            if (dt < 0) dt = 0;
+            if (dt > 0.1) dt = 0.1;
+
+            double velX = 0;
+            double velY = 0;
+
+            if (dt > 0.00001)
+            {
+                velX = (px - _prevSmoothX) / dt;
+                velY = (py - _prevSmoothY) / dt;
+            }
+
+            _prevSmoothX = px;
+            _prevSmoothY = py;
+
+            bool moving = _world.IsLocalWalking || Math.Abs(velX) + Math.Abs(velY) > 0.5;
+            _camera.Update(dt, px, py, velX, velY, moving);
+
+            _world.CameraFollow = true;
+            _world.CameraAngle = _camera.Angle;
+            _world.CameraZoom = _camera.Zoom;
+            _world.CameraX = _camera.FocusX;
+            _world.CameraY = _camera.FocusY;
+        }
+
+        /// <summary>While the left button steers, the target is the tile under the cursor.</summary>
+        private void UpdateHoldTarget()
+        {
+            if (!_movement.IsHolding) return;
+            if (_loginMode || _pauseOpen || _chatMode || _interaction.MenuOpen) return;
+            if (!IsInWorldView(_mouseCanvas)) return;
+
+            int tileX, tileY;
+            _worldRenderer.LastProjection.ScreenToTile(_mouseCanvas.X, _mouseCanvas.Y, out tileX, out tileY);
+            _movement.MoveHoldTarget(tileX, tileY);
         }
 
         // -- hover & cursor ----------------------------------------------------
@@ -384,6 +477,7 @@ namespace DartScape.Client
             if (canvas.X < 0 || canvas.Y < 0 || canvas.X >= viewWidth || canvas.Y >= viewHeight) return false;
             if (canvas.Y < Hud.TopBarHeight) return false;
             if (Hud.MinimapBounds(viewWidth).Contains(canvas.X, canvas.Y)) return false;
+            if (Hud.RunOrbBounds(viewWidth).Contains(canvas.X, canvas.Y)) return false;
 
             return true;
         }
@@ -397,26 +491,19 @@ namespace DartScape.Client
 
         private void UpdateHover()
         {
-            if (_loginMode || _pauseOpen)
+            if (_loginMode || _pauseOpen || _chatMode || _interaction.MenuOpen)
             {
-                _hoverAction = null;
+                _interaction.ClearHover();
                 return;
             }
 
-            if (_menuEntries != null)
+            if (!_mouseInside || !IsInWorldView(_mouseCanvas))
             {
-                _hoverAction = _menuEntries.Count > 0 ? _menuEntries[0].Text : null;
+                _interaction.ClearHover();
                 return;
             }
 
-            if (_chatMode || !IsInWorldView(_mouseCanvas))
-            {
-                _hoverAction = null;
-                return;
-            }
-
-            List<MenuEntry> menu = BuildWorldMenuAt(_mouseCanvas);
-            _hoverAction = menu.Count > 0 ? menu[0].Text : null;
+            _interaction.Update(0, _mouseCanvas, _worldRenderer.LastProjection, true);
         }
 
         private void UpdateCursor()
@@ -434,9 +521,16 @@ namespace DartScape.Client
                 return;
             }
 
-            if (_menuEntries != null)
+            if (_interaction.MenuOpen)
             {
-                Cursor = _menuGeometry.RowAt(_mouseCanvas.X, _mouseCanvas.Y) >= 0 ? Cursors.Hand : Cursors.Default;
+                Cursor = _interaction.MenuGeometry.RowAt(_mouseCanvas.X, _mouseCanvas.Y) >= 0
+                    ? Cursors.Hand : Cursors.Default;
+                return;
+            }
+
+            if (_chatMode)
+            {
+                Cursor = Cursors.Default;
                 return;
             }
 
@@ -444,7 +538,7 @@ namespace DartScape.Client
 
             if (_mouseCanvas.X >= viewWidth)
             {
-                if (_mouseCanvas.Y < TabStripHeight)
+                if (_mouseCanvas.Y < 26)
                 {
                     Cursor = Cursors.Hand;
                     return;
@@ -467,13 +561,29 @@ namespace DartScape.Client
                 return;
             }
 
-            if (Hud.MinimapBounds(viewWidth).Contains(_mouseCanvas.X, _mouseCanvas.Y))
+            if (Hud.MinimapBounds(viewWidth).Contains(_mouseCanvas.X, _mouseCanvas.Y)
+                || Hud.RunOrbBounds(viewWidth).Contains(_mouseCanvas.X, _mouseCanvas.Y))
             {
                 Cursor = Cursors.Hand;
                 return;
             }
 
-            Cursor = _hoverAction != null && _hoverAction != "Walk here" ? Cursors.Hand : Cursors.Default;
+            // World view: the interaction controller already resolved what a click would do
+            // there, so the cursor shape is simply mirrored from it.
+            switch (_interaction.Cursor)
+            {
+                case CursorKind.Hand:
+                    Cursor = Cursors.Hand;
+                    break;
+
+                case CursorKind.Attack:
+                    Cursor = Cursors.Cross;
+                    break;
+
+                default:
+                    Cursor = Cursors.Default;
+                    break;
+            }
         }
 
         // -- keyboard ----------------------------------------------------------
@@ -517,18 +627,18 @@ namespace DartScape.Client
                 return;
             }
 
-            if (_menuEntries != null)
+            if (_interaction.MenuOpen)
             {
                 if (e.KeyCode == Keys.Escape)
                 {
-                    _menuEntries = null;
+                    _interaction.CloseMenu();
                     e.Handled = true;
                     e.SuppressKeyPress = true;
                     return;
                 }
 
                 // Any other key dismisses the open menu and is then handled normally.
-                _menuEntries = null;
+                _interaction.CloseMenu();
             }
 
             if (_chatMode)
@@ -578,8 +688,19 @@ namespace DartScape.Client
                     if (IsMovementOrCameraKey(e.KeyCode))
                     {
                         _heldKeys.Add(e.KeyCode);
+
+                        // Take the first step on the key press itself, not on the next tick.
+                        UpdateHeldControls(0, DartScape.Core.TimeUtil.MonotonicMs());
+
                         e.Handled = true;
                     }
+                    break;
+
+                case Keys.ShiftKey:
+                case Keys.LShiftKey:
+                case Keys.RShiftKey:
+                    _movement.SetShift(true);
+                    e.Handled = true;
                     break;
 
                 case Keys.R:
@@ -604,6 +725,7 @@ namespace DartScape.Client
                     {
                         _pauseOpen = true;
                         ClearHeldControls();
+                        _interaction.ClearHover();
                         e.Handled = true;
                     }
                     break;
@@ -615,6 +737,11 @@ namespace DartScape.Client
             // Always release, whatever mode the key was pressed in: a key held when chat or
             // the pause menu opened must not stay stuck as "held" after it closes.
             _heldKeys.Remove(e.KeyCode);
+
+            if (e.KeyCode == Keys.ShiftKey || e.KeyCode == Keys.LShiftKey || e.KeyCode == Keys.RShiftKey)
+            {
+                _movement.SetShift(false);
+            }
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -622,6 +749,8 @@ namespace DartScape.Client
             // Alt-tabbing away while holding a direction key would otherwise leave the
             // player walking into a wall forever, because the key-up goes to another window.
             ClearHeldControls();
+            _mouseInside = false;
+            _interaction.ClearHover();
             base.OnDeactivate(e);
         }
 
@@ -734,6 +863,7 @@ namespace DartScape.Client
         {
             Point canvas = ToCanvas(e.Location);
             _mouseCanvas = canvas;
+            _mouseInside = true;
 
             if (_loginMode)
             {
@@ -775,21 +905,22 @@ namespace DartScape.Client
                 return;
             }
 
-            if (_menuEntries != null)
+            if (_interaction.MenuOpen)
             {
                 if (e.Button == MouseButtons.Left)
                 {
-                    int row = _menuGeometry.RowAt(canvas.X, canvas.Y);
-                    List<MenuEntry> entries = _menuEntries;
-                    _menuEntries = null;
+                    int row = _interaction.MenuRowAt(canvas.X, canvas.Y);
+                    List<MenuEntry> entries = _interaction.Menu;
+                    _interaction.CloseMenu();
                     if (row >= 0 && row < entries.Count) ExecuteMenuEntry(entries[row]);
                 }
                 else
                 {
                     // Right click on an open menu closes it, the same as clicking away.
-                    _menuEntries = null;
+                    _interaction.CloseMenu();
                 }
 
+                UpdateHover();
                 UpdateCursor();
                 return;
             }
@@ -797,6 +928,7 @@ namespace DartScape.Client
             if (e.Button == MouseButtons.Middle)
             {
                 _middleDragging = true;
+                _middleDragged = false;
                 _lastMiddleX = canvas.X;
                 return;
             }
@@ -811,6 +943,7 @@ namespace DartScape.Client
             if (e.Button != MouseButtons.Left) return;
 
             HandleWorldLeftClick(canvas);
+            UpdateHover();
             UpdateCursor();
         }
 
@@ -818,6 +951,7 @@ namespace DartScape.Client
         {
             Point canvas = ToCanvas(e.Location);
             _mouseCanvas = canvas;
+            _mouseInside = true;
 
             if (_loginMode)
             {
@@ -832,8 +966,8 @@ namespace DartScape.Client
 
                 if (dx != 0)
                 {
-                    _world.CameraAngle = WorldInteraction.WrapAngle(
-                        _world.CameraAngle + dx * WorldInteraction.CameraDragSpeed);
+                    _camera.DragTurn(dx);
+                    _middleDragged = true;
                 }
             }
 
@@ -842,31 +976,57 @@ namespace DartScape.Client
 
         private void OnMouseUp(object sender, MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Middle) _middleDragging = false;
+            if (e.Button == MouseButtons.Middle)
+            {
+                if (_middleDragging)
+                {
+                    _middleDragging = false;
+                    if (_middleDragged)
+                    {
+                        _middleDragged = false;
+                        _camera.EndTurn();
+                    }
+                }
+                return;
+            }
+
+            if (e.Button == MouseButtons.Left && _movement.IsHolding)
+            {
+                _movement.EndHoldToWalk(DartScape.Core.TimeUtil.MonotonicMs());
+            }
         }
 
         private void OnMouseLeave(object sender, EventArgs e)
         {
             // Without clearing the hover action the top bar keeps advertising an action for
             // a tile the cursor is no longer over.
-            _hoverAction = null;
+            _mouseInside = false;
+            _interaction.ClearHover();
             if (!_middleDragging && !_loginMode) UpdateCursor();
         }
 
         private void OnMouseWheel(object sender, MouseEventArgs e)
         {
-            if (_loginMode || _pauseOpen) return;
+            if (_loginMode || _pauseOpen || _interaction.MenuOpen) return;
 
-            _world.AdjustZoom(e.Delta > 0 ? 0.1 : -0.1);
+            // A wheel notch sets the target; the rendered zoom chases it smoothly instead of
+            // snapping every projected coordinate in a single frame.
+            _camera.NudgeZoom(e.Delta > 0 ? 0.1 : -0.1);
         }
 
         // -- world interaction -------------------------------------------------
 
         private void OpenMenu(List<MenuEntry> entries, Point anchor)
         {
-            _menuEntries = entries;
-            _menuGeometry = _hud.MeasureContextMenu(entries, anchor.X, anchor.Y, CanvasWidth, CanvasHeight);
-            _hoverAction = entries.Count > 0 ? entries[0].Text : null;
+            ContextMenuGeometry geometry = _hud.MeasureContextMenu(entries, anchor.X, anchor.Y,
+                CanvasWidth, CanvasHeight);
+            _interaction.OpenMenu(entries, geometry);
+        }
+
+        private void StopAndFace(int tileX, int tileY)
+        {
+            _movement.Cancel();
+            _world.FaceTowards(tileX, tileY);
         }
 
         private void ExecuteMenuEntry(MenuEntry entry)
@@ -879,18 +1039,29 @@ namespace DartScape.Client
                     return;
 
                 case MenuKind.Walk:
-                    _client.WalkTo(entry.X, entry.Y);
+                {
+                    bool ok = _client.WalkTo(entry.X, entry.Y);
+                    _interaction.MarkDestination(entry.X, entry.Y, !ok, DartScape.Core.TimeUtil.MonotonicMs());
+                    return;
+                }
+
+                case MenuKind.Examine:
+                    _world.AddChatMessage(entry.ExamineText, 2);
+                    if (entry.X != 0 || entry.Y != 0) StopAndFace(entry.X, entry.Y);
                     return;
 
                 case MenuKind.NpcAction:
+                    StopAndFace(entry.X, entry.Y);
                     _client.SendNpcAction(entry.TargetIndex, entry.Option);
                     return;
 
                 case MenuKind.PlayerAction:
+                    StopAndFace(entry.X, entry.Y);
                     _client.SendPlayerAction(entry.TargetIndex, entry.Option);
                     return;
 
                 case MenuKind.Pickup:
+                    StopAndFace(entry.X, entry.Y);
                     _client.SendPickup(entry.ItemId, entry.X, entry.Y);
                     return;
 
@@ -925,8 +1096,9 @@ namespace DartScape.Client
             }
 
             if (canvas.Y >= viewHeight) return;                                       // chat box
-            if (Hud.MinimapBounds(viewWidth).Contains(canvas.X, canvas.Y)) return;    // minimap
             if (canvas.Y < Hud.TopBarHeight) return;                                  // status bar
+            if (Hud.MinimapBounds(viewWidth).Contains(canvas.X, canvas.Y)) return;    // minimap
+            if (Hud.RunOrbBounds(viewWidth).Contains(canvas.X, canvas.Y)) return;     // run orb
 
             List<MenuEntry> menu2 = BuildWorldMenuAt(canvas);
             if (menu2.Count > 0) OpenMenu(menu2, canvas);
@@ -936,6 +1108,7 @@ namespace DartScape.Client
         {
             int viewWidth = CanvasWidth - Hud.SidebarWidth;
             int viewHeight = CanvasHeight - Hud.ChatHeight;
+            long nowMs = DartScape.Core.TimeUtil.MonotonicMs();
 
             if (canvas.X >= viewWidth)
             {
@@ -969,19 +1142,60 @@ namespace DartScape.Client
             LoginRect minimap = Hud.MinimapBounds(viewWidth);
             if (minimap.Contains(canvas.X, canvas.Y))
             {
+                if (WorldRenderer.MinimapCompassHit(_world, minimap.X, minimap.Y, minimap.Width,
+                    canvas.X, canvas.Y))
+                {
+                    // Smooth shortest-arc turn back to the default north view.
+                    _camera.FaceNorth();
+                    return;
+                }
+
+                _movement.EndHoldToWalk(nowMs);
+
                 int tileX, tileY;
                 if (WorldRenderer.MinimapToTile(_world, minimap.X, minimap.Y, minimap.Width,
                     canvas.X, canvas.Y, out tileX, out tileY))
                 {
-                    _client.WalkTo(tileX, tileY);
+                    bool ok = _client.WalkTo(tileX, tileY);
+                    _interaction.MarkDestination(tileX, tileY, !ok, nowMs);
                 }
+                return;
+            }
+
+            if (Hud.RunOrbBounds(viewWidth).Contains(canvas.X, canvas.Y))
+            {
+                ToggleRun();
                 return;
             }
 
             if (canvas.Y < Hud.TopBarHeight) return;
 
             List<MenuEntry> menu = BuildWorldMenuAt(canvas);
-            if (menu.Count > 0) ExecuteMenuEntry(menu[0]);
+            if (menu.Count == 0) return;
+
+            MenuEntry first = menu[0];
+
+            if (first.Kind == MenuKind.Walk)
+            {
+                // A click on the ground starts walking AND arms hold-to-walk: while the
+                // button stays down the tile under the cursor steers the player; releasing
+                // finishes the step in progress and stops. Entity, item and UI clicks take
+                // the branches above or below and never arm this.
+                ClientPlayer me = _world.Me;
+                if (me != null && first.X == me.X && first.Y == me.Y) return;
+
+                bool ok = _movement.BeginHoldToWalk(first.X, first.Y, nowMs);
+                _interaction.MarkDestination(first.X, first.Y, !ok, nowMs);
+
+                if (!ok)
+                {
+                    // Unreachable: keep the red cross, drop the dead gesture.
+                    _movement.EndHoldToWalk(nowMs);
+                }
+                return;
+            }
+
+            ExecuteMenuEntry(first);
         }
 
         private int InventorySlotAt(Point canvas, int viewWidth)
@@ -1035,20 +1249,22 @@ namespace DartScape.Client
             OptionsLayout layout = OptionsLayout.For(CanvasWidth - Hud.SidebarWidth);
 
             if (layout.RunToggle.Contains(canvas.X, canvas.Y)) ToggleRun();
-            else if (layout.ZoomMinus.Contains(canvas.X, canvas.Y)) _world.AdjustZoom(-0.1);
-            else if (layout.ZoomValue.Contains(canvas.X, canvas.Y)) _world.CameraZoom = 1.0;
-            else if (layout.ZoomPlus.Contains(canvas.X, canvas.Y)) _world.AdjustZoom(0.1);
-            else if (layout.FaceNorth.Contains(canvas.X, canvas.Y)) _world.CameraAngle = 0;
+            else if (layout.ZoomMinus.Contains(canvas.X, canvas.Y)) _camera.NudgeZoom(-0.1);
+            else if (layout.ZoomValue.Contains(canvas.X, canvas.Y)) _camera.ResetZoom();
+            else if (layout.ZoomPlus.Contains(canvas.X, canvas.Y)) _camera.NudgeZoom(0.1);
+            else if (layout.FaceNorth.Contains(canvas.X, canvas.Y)) _camera.FaceNorth();
             else if (layout.ShowFps.Contains(canvas.X, canvas.Y)) _world.ShowFps = !_world.ShowFps;
         }
 
         private void Logout()
         {
             _pauseOpen = false;
-            _menuEntries = null;
-            _hoverAction = null;
+            _interaction.CloseMenu();
+            _interaction.ClearHover();
+            _interaction.ClearMarker();
             _loginMode = true;
             _loginStatus = "Logged out.";
+            _cameraAttached = false;
             ClearHeldControls();
             _client.Disconnect();
         }

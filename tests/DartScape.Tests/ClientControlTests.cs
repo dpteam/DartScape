@@ -202,7 +202,7 @@ namespace DartScape.Tests
 
                 List<MenuEntry> menu = WorldInteraction.BuildWorldMenu(world, npc, 280, 170, projection);
 
-                Harness.Equal(4, menu.Count, "two actions, walk, cancel");
+                Harness.Equal(5, menu.Count, "two actions, examine, walk, cancel");
                 Harness.Equal("Talk-to Man", menu[0].Text, "first option is the default");
                 Harness.True(menu[0].Kind == MenuKind.NpcAction, "default kind");
                 Harness.Equal(100, menu[0].TargetIndex, "npc index");
@@ -211,10 +211,16 @@ namespace DartScape.Tests
                 Harness.Equal("Pickpocket Man", menu[1].Text, "second non-empty option");
                 Harness.Equal(2, menu[1].Option, "option keeps its cache index");
 
-                Harness.Equal("Walk here", menu[2].Text, "walk entry");
-                Harness.True(menu[2].Kind == MenuKind.Walk, "walk kind");
-                Harness.Equal("Cancel", menu[3].Text, "cancel is last");
-                Harness.True(menu[3].Kind == MenuKind.Cancel, "cancel kind");
+                Harness.True(menu[2].Kind == MenuKind.Examine, "examine is offered for an NPC");
+                Harness.Equal("Examine Man", menu[2].Text, "examine label");
+                Harness.True(menu[2].ExamineText.Length > 0, "examine carries a description");
+                Harness.Equal(3223, menu[2].X, "examine knows the NPC tile x");
+                Harness.Equal(3218, menu[2].Y, "examine knows the NPC tile y");
+
+                Harness.Equal("Walk here", menu[3].Text, "walk entry");
+                Harness.True(menu[3].Kind == MenuKind.Walk, "walk kind");
+                Harness.Equal("Cancel", menu[4].Text, "cancel is last");
+                Harness.True(menu[4].Kind == MenuKind.Cancel, "cancel kind");
             });
 
             Harness.Test("an NPC without cache actions still yields a usable default", () =>
@@ -301,28 +307,32 @@ namespace DartScape.Tests
                 Harness.Equal(995, menu[0].ItemId, "item id");
                 Harness.Equal(3223, menu[0].X, "item x");
                 Harness.Equal(3218, menu[0].Y, "item y");
-                Harness.Equal("Walk here", menu[1].Text, "walk stays available");
-                Harness.Equal("Cancel", menu[2].Text, "cancel last");
+                Harness.True(menu[1].Kind == MenuKind.Examine, "examine is offered for a ground item");
+                Harness.Equal("Examine item 995", menu[1].Text, "examine label without cache definitions");
+                Harness.Equal("Walk here", menu[2].Text, "walk stays available");
+                Harness.Equal("Cancel", menu[3].Text, "cancel last");
 
                 List<MenuEntry> empty = WorldInteraction.BuildWorldMenu(world, null, 0, 0, projection);
                 Harness.Equal("Walk here", empty[0].Text, "bare ground walks");
                 Harness.True(empty[0].Kind == MenuKind.Walk, "bare ground kind");
             });
 
-            Harness.Test("the inventory menu offers the item action and Drop", () =>
+            Harness.Test("the inventory menu offers the item action, Drop and Examine", () =>
             {
                 var world = new ClientWorld();
                 world.Inventory[3] = new ClientWorld.ItemSlot { Id = 995, Amount = 10 };
 
                 List<MenuEntry> menu = WorldInteraction.BuildInventoryMenu(world, 3);
 
-                Harness.Equal(3, menu.Count, "action, drop, cancel");
+                Harness.Equal(4, menu.Count, "action, drop, examine, cancel");
                 Harness.True(menu[0].Kind == MenuKind.InventoryAction, "default is the item action");
                 Harness.Equal(3, menu[0].Slot, "slot");
                 Harness.Equal(995, menu[0].ItemId, "item id");
                 Harness.Equal("Drop item 995", menu[1].Text, "drop label without cache definitions");
                 Harness.True(menu[1].Kind == MenuKind.DropInventory, "drop kind");
-                Harness.True(menu[2].Kind == MenuKind.Cancel, "cancel last");
+                Harness.True(menu[2].Kind == MenuKind.Examine, "examine is offered for an inventory item");
+                Harness.Equal("Examine item 995", menu[2].Text, "inventory examine label");
+                Harness.True(menu[3].Kind == MenuKind.Cancel, "cancel last");
 
                 List<MenuEntry> empty = WorldInteraction.BuildInventoryMenu(world, 4);
                 Harness.Equal(0, empty.Count, "an empty slot has no menu");

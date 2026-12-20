@@ -36,7 +36,9 @@ namespace DartScape.Launcher
 
         private readonly WebBrowser _browser;
         private readonly LauncherSettings _settings;
+        private readonly LaunchGate _gate = new LaunchGate();
         private Process _game;
+        private bool _closing;
 
         public LauncherForm()
         {
@@ -333,17 +335,40 @@ namespace DartScape.Launcher
             LaunchGame();
         }
 
+        /// <summary>
+        /// Handles the Play click: one launch at a time, and every path ends in a
+        /// terminal event the page can act on.
+        /// </summary>
+        /// <remarks>
+        /// The page keeps the button on "Launching..." until it receives <c>launched</c>,
+        /// <c>exited</c> or <c>error</c>; <c>status</c> is informational only. So every
+        /// early exit here must release the gate and send one of those three, or the
+        /// button stays dead for the rest of the session.
+        /// </remarks>
         private void LaunchGame()
         {
-            if (_game != null && !_game.HasExited)
+            LaunchRequest request = _gate.Request(_game != null && !_game.HasExited);
+
+            if (request == LaunchRequest.AlreadyRunning)
             {
-                Send("status", "DartScape is already running.");
+                // 'launched' and not 'status': a client really is running, so the page
+                // settles on the Playing state instead of leaving a dead button.
+                Send("launched", "DartScape is already running.");
+                return;
+            }
+
+            if (request == LaunchRequest.AlreadyStarting)
+            {
+                // A probe from an earlier click is still in flight; its own completion
+                // sends the terminal event, so this click only gets an explanation.
+                Send("status", "DartScape is already starting.");
                 return;
             }
 
             string exe = LauncherSettings.FindClientExecutable();
             if (exe == null)
             {
+                _gate.Failed();
                 Send("error", "DartScape.Client.exe was not found next to the launcher.");
                 return;
             }
@@ -361,23 +386,65 @@ namespace DartScape.Launcher
                 int reachablePort;
                 bool reachable = TryResolveReachable(host, port, out reachableHost, out reachablePort);
 
-                BeginInvoke((MethodInvoker)(() =>
+                PostToUi((MethodInvoker)(() =>
                     StartClient(exe, host, port, reachable, reachableHost, reachablePort)));
             });
 
             thread.IsBackground = true;
             thread.Name = "DartScape launcher launch";
-            thread.Start();
+
+            try
+            {
+                thread.Start();
+            }
+            catch (Exception ex)
+            {
+                // A thread that never ran would leave the page waiting for an event that
+                // cannot come; release the gate and report it like any other failure.
+                _gate.Failed();
+                Log.Exception("Launcher", ex, "Could not start the reachability probe");
+                Send("error", "Could not start DartScape: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Runs <paramref name="action"/> on the UI thread, or drops it when the window is
+        /// gone.
+        /// </summary>
+        /// <remarks>
+        /// Every background worker here (launch probe, ping, worlds) finishes by calling
+        /// back into the form. <see cref="Control.BeginInvoke"/> throws once the handle is
+        /// destroyed, and an exception on a worker thread nobody is joining terminates the
+        /// whole process — closing the launcher mid-probe used to do exactly that.
+        /// </remarks>
+        private void PostToUi(MethodInvoker action)
+        {
+            if (_closing) return;
+
+            try
+            {
+                BeginInvoke(action);
+            }
+            catch (Exception)
+            {
+                // The window closed while the worker was still running.
+            }
         }
 
         private void StartClient(string exe, string originalHost, int originalPort,
             bool reachable, string reachableHost, int reachablePort)
         {
+            // The probe finished, but nobody is waiting for it any more: the window is
+            // closing, or the request was cancelled. Starting a process now would leave
+            // a game running with no launcher to own it.
+            if (_closing || !_gate.IsStarting) return;
+
             try
             {
                 if (_game != null && !_game.HasExited)
                 {
-                    Send("status", "DartScape is already running.");
+                    _gate.Failed();
+                    Send("launched", "DartScape is already running.");
                     return;
                 }
 
@@ -420,18 +487,38 @@ namespace DartScape.Launcher
                 // Told to the client so it does not pause on exit waiting for a key.
                 startInfo.EnvironmentVariables["DARTSCAPE_LAUNCHED"] = "1";
 
-                _game = Process.Start(startInfo);
+                Process process = Process.Start(startInfo);
 
-                if (_game == null)
+                if (process == null)
                 {
+                    // Documented as never returning null, which is not the same as always
+                    // returning a process; treat it like any other failed launch.
+                    _gate.Failed();
                     Send("error", "The client did not start.");
                     return;
                 }
 
-                _game.EnableRaisingEvents = true;
-                _game.Exited += OnGameExited;
+                try
+                {
+                    process.EnableRaisingEvents = true;
+                    process.Exited += OnGameExited;
+                }
+                catch (Exception ex)
+                {
+                    // Without the Exited event the launcher would never hear that the game
+                    // ended, and the button would sit on Playing for good. Refuse the
+                    // launch instead of leaving it half-wired.
+                    try { process.Dispose(); } catch (Exception) { }
+                    _gate.Failed();
+                    Log.Exception("Launcher", ex, "Could not watch the client process");
+                    Send("error", "Could not monitor DartScape: " + ex.Message);
+                    return;
+                }
 
-                Log.Info("Launcher", "Started {0} (pid {1}) for {2}.", exe, _game.Id, _settings.Name);
+                _game = process;
+                _gate.Started();
+
+                Log.Info("Launcher", "Started {0} (pid {1}) for {2}.", exe, process.Id, _settings.Name);
                 Send("launched", "DartScape is starting. Have fun, " + _settings.Name + "!");
 
                 // Hide the launcher while playing; the taskbar button brings it back.
@@ -439,6 +526,7 @@ namespace DartScape.Launcher
             }
             catch (Exception ex)
             {
+                _gate.Failed();
                 Log.Exception("Launcher", ex, "Could not start the client");
                 Send("error", "Could not start DartScape: " + ex.Message);
             }
@@ -530,40 +618,75 @@ namespace DartScape.Launcher
         {
             try
             {
-                BeginInvoke((MethodInvoker)(() =>
-                {
-                    Process game = _game;
-                    if (game == null) return;
-
-                    // Read the exit code before disposing: the value is only available
-                    // while the Process object is alive.
-                    int code = -1;
-                    try { code = game.ExitCode; } catch (Exception) { }
-
-                    // Detach and release the process object. Keeping a dead Process around
-                    // means the next launch starts from a stale reference, and the Exited
-                    // handler is one more root that keeps the whole launcher alive per game.
-                    _game = null;
-                    game.Exited -= OnGameExited;
-                    try { game.Dispose(); } catch (Exception) { }
-
-                    WindowState = FormWindowState.Normal;
-                    Activate();
-
-                    if (code == 0)
-                    {
-                        Send("status", "DartScape closed.");
-                    }
-                    else
-                    {
-                        Send("error", "DartScape closed unexpectedly (code " + code + "). See the logs folder.");
-                    }
-                }));
+                BeginInvoke((MethodInvoker)(() => FinishGame(sender as Process)));
             }
             catch (Exception)
             {
-                // Window is closing.
+                // Window is closing; Dispose releases the process.
             }
+        }
+
+        /// <summary>
+        /// Releases the finished client and tells the page it is gone.
+        /// </summary>
+        /// <remarks>
+        /// Runs on the UI thread after the <c>Exited</c> notification has been queued, so
+        /// it can arrive after the user already started a new launch. The identity check
+        /// keeps a stale notification (a process that was replaced or already released)
+        /// from clearing the state of the launch that is in progress.
+        /// </remarks>
+        private void FinishGame(Process game)
+        {
+            if (game == null || !ReferenceEquals(game, _game)) return;
+
+            // Read the exit code before disposing: the value is only available while the
+            // Process object is alive.
+            int code = -1;
+            try { code = game.ExitCode; } catch (Exception) { }
+
+            // Detach and release the process object. Keeping a dead Process around
+            // means the next launch starts from a stale reference, and the Exited
+            // handler is one more root that keeps the whole launcher alive per game.
+            _game = null;
+            _gate.Exited();
+            try { game.Exited -= OnGameExited; } catch (Exception) { }
+            try { game.Dispose(); } catch (Exception) { }
+
+            if (_closing) return;
+
+            WindowState = FormWindowState.Normal;
+            Activate();
+
+            // An explicit 'exited' event, not 'status': the page has to reset the Play
+            // button, and 'status' deliberately never touches it.
+            Send("exited", BuildExitedPayload(code));
+        }
+
+        /// <summary>
+        /// Formats the payload of the <c>exited</c> event: a flat object with the exit
+        /// code, whether it was clean, and the sentence shown to the player.
+        /// </summary>
+        /// <remarks>
+        /// The page parses it with <c>JSON.parse</c> on IE8+ and with its own flat parser
+        /// on IE7, so the shape must stay one level deep with a bare number: anything
+        /// nested (or a code quoted as a string) would arrive as null on the oldest
+        /// engine and read as a successful exit.
+        /// </remarks>
+        public static string BuildExitedPayload(int exitCode)
+        {
+            string code = exitCode.ToString(CultureInfo.InvariantCulture);
+            bool clean = exitCode == 0;
+
+            string text = clean
+                ? "DartScape closed."
+                : "DartScape closed unexpectedly (code " + code + "). See the logs folder.";
+
+            var json = new StringBuilder(160);
+            json.Append("{\"code\":").Append(code);
+            json.Append(",\"ok\":").Append(clean ? "true" : "false");
+            json.Append(",\"text\":").Append(JsonQuote(text));
+            json.Append('}');
+            return json.ToString();
         }
 
         private void OnPing(string serverText)
@@ -615,7 +738,7 @@ namespace DartScape.Launcher
                 json.Append('}');
 
                 string payload = json.ToString();
-                BeginInvoke((MethodInvoker)(() => Send("ping", payload)));
+                PostToUi((MethodInvoker)(() => Send("ping", payload)));
             });
 
             thread.IsBackground = true;
@@ -667,7 +790,7 @@ namespace DartScape.Launcher
                 }
 
                 string payload = json;
-                BeginInvoke((MethodInvoker)(() => Send("worlds", payload)));
+                PostToUi((MethodInvoker)(() => Send("worlds", payload)));
             });
 
             thread.IsBackground = true;
@@ -897,6 +1020,11 @@ namespace DartScape.Launcher
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // Stop a launch that is still probing: without this its StartClient would run
+            // on a disposed form (or start a game nobody can see or close).
+            _closing = true;
+            _gate.Cancel();
+
             base.OnFormClosing(e);
             _settings.Save();
         }
@@ -905,6 +1033,11 @@ namespace DartScape.Launcher
         {
             if (disposing)
             {
+                // A probe finishing after this point must not start a process or touch a
+                // disposed browser, even if closing was skipped (Dispose called directly).
+                _closing = true;
+                _gate.Cancel();
+
                 // Release the child process before the browser: a running game never outlives
                 // its launcher, and a stale Process (with its Exited handler) would keep this
                 // form rooted until the process object was finalised.
@@ -923,6 +1056,102 @@ namespace DartScape.Launcher
                 }
             }
             base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>What the launcher should do with a Play click.</summary>
+    public enum LaunchRequest
+    {
+        /// <summary>Nothing is running or starting: probe the server and start the client.</summary>
+        Start,
+
+        /// <summary>A client process is already running.</summary>
+        AlreadyRunning,
+
+        /// <summary>An earlier click is still probing; that request owns the outcome.</summary>
+        AlreadyStarting
+    }
+
+    /// <summary>
+    /// The single-launch rule behind the Play button: at most one probe in flight and,
+    /// as a consequence, at most one game process.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The page ignores a second click while it shows "Launching...", but that is a
+    /// convenience, not the rule: the page can be reloaded and lose its state, and the
+    /// reachability probe runs for seconds between the click and <c>Process.Start</c>.
+    /// Two probes started from two clicks would both reach <c>Process.Start</c> and put
+    /// two clients on the same account.
+    /// </para>
+    /// <para>
+    /// The starting and running flags are separate on purpose. <see cref="Exited"/>
+    /// clears only the running flag: the exit notification travels through the message
+    /// queue, so it can arrive after the user has already started a new launch, and
+    /// clearing the starting flag there would open the door to the second process this
+    /// class exists to prevent.
+    /// </para>
+    /// <para>Every member is called on the UI thread, so no locking is needed.</para>
+    /// </remarks>
+    public sealed class LaunchGate
+    {
+        private bool _starting;
+        private bool _running;
+
+        /// <summary>True while a click's reachability probe is still in flight.</summary>
+        public bool IsStarting
+        {
+            get { return _starting; }
+        }
+
+        /// <summary>True between <see cref="Started"/> and <see cref="Exited"/>.</summary>
+        public bool IsRunning
+        {
+            get { return _running; }
+        }
+
+        /// <summary>
+        /// Decides what a Play click does. <paramref name="gameRunning"/> is the
+        /// caller's own check of the process object, which is the truth about whether a
+        /// client is alive; the flags here only answer "is a launch already under way".
+        /// </summary>
+        public LaunchRequest Request(bool gameRunning)
+        {
+            // The process object wins over the flag every time: a missed Exited
+            // notification must not lock the button on "already running" for good.
+            _running = gameRunning;
+
+            if (_running) return LaunchRequest.AlreadyRunning;
+            if (_starting) return LaunchRequest.AlreadyStarting;
+
+            _starting = true;
+            return LaunchRequest.Start;
+        }
+
+        /// <summary>The probe succeeded and a client process is now running.</summary>
+        public void Started()
+        {
+            _starting = false;
+            _running = true;
+        }
+
+        /// <summary>The launch attempt ended without a running client.</summary>
+        public void Failed()
+        {
+            _starting = false;
+            _running = false;
+        }
+
+        /// <summary>The client process ended. Leaves a pending probe alone.</summary>
+        public void Exited()
+        {
+            _running = false;
+        }
+
+        /// <summary>The launcher is closing: a pending probe must not start anything.</summary>
+        public void Cancel()
+        {
+            _starting = false;
         }
     }
 }

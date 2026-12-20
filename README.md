@@ -64,17 +64,26 @@ Type a name and a password — the account is created on first login — and pre
 
 In game:
 
-* **Click** a tile, NPC, item or other player — the top bar shows what the click
-  will do (Walk here, Talk-to, Attack, Pick up) and the click performs it.
-* **Right-click** opens the full context menu: every NPC option, Walk here, and
-  Use/Drop for inventory items.
-* **WASD** or the **arrow keys** walk relative to the screen.
-* **Q / E** or **middle-button drag** rotate the camera continuously; the **mouse
-  wheel** zooms (70%–160%).
-* **Click the minimap** to walk to that spot.
-* **Enter** opens chat, **R** toggles run, **F1–F6** switch sidebar tabs, and
-  **Esc** opens the game menu (Resume, Options, Log out, Exit to desktop). The
-  Options tab also holds camera zoom, Face north, Show FPS and Run toggles.
+* **Click** a tile, NPC, item or other player — the action under the cursor is
+  shown in the top bar and next to the pointer, the tile is outlined green (or
+  red when unreachable), the click leaves a marker and dots along the route, and
+  the character walks/acts. Unreachable clicks get a red cross instead of silence.
+* **Hold the left button** on the ground to steer: the character keeps walking
+  towards the pointer until the button is released.
+* **Right-click** opens the full context menu: every NPC option, Walk here,
+  Examine, and Use/Drop for inventory items.
+* **WASD** or the **arrow keys** walk relative to the screen and slide along
+  walls when the direct step is blocked.
+* **Q / E** or **middle-button drag** rotate the camera; it eases to the nearest
+  45° detent when released. The **mouse wheel**, `±` in Options or clicking the
+  zoom percentage change the zoom smoothly (70%–160%).
+* **Run** is toggled with **R** or the run orb under the minimap, or held with
+  **Shift**; the orb shows the run energy (the same drain and regen as the
+  server).
+* **Click the minimap** to walk there; clicking the **N** compass faces north.
+* **Enter** opens chat, **F1–F6** switch sidebar tabs, and **Esc** opens the game
+  menu (Resume, Options, Log out, Exit to desktop). The Options tab also holds
+  zoom, Face north, Run, Show FPS and the control reference.
 
 ### Hosting
 
@@ -187,13 +196,23 @@ dotnet build DartScape.slnx -c Release
 tests\DartScape.Tests\bin\Release\net40\DartScape.Tests.exe --cache assets\cache317
 ```
 
-286 tests, no test framework — the harness is a hundred lines and runs on 4.0.
-271 run without any arguments, 10 need the cache (`--cache assets\cache317`) and
+343 tests, no test framework — the harness is a hundred lines and runs on 4.0.
+326 run without any arguments, 12 need the cache (`--cache assets\cache317`) and
 5 need a running server (`--live 127.0.0.1:43594`). They cover the wire format,
-the crypto, the cache, the game model and the infrastructure. The cache tests
-run against the real 11 MB cache in the repository, which is what caught the
-length-table index format, the newline-terminated definition strings and the
-headerless bzip2 framing.
+the crypto, the cache, the game model, the client control controllers and the
+infrastructure. The cache tests run against the real 11 MB cache in the
+repository, which is what caught the length-table index format, the
+newline-terminated definition strings and the headerless bzip2 framing.
+
+### Offline render fixtures
+
+The client can draw one synthetic frame to a PNG and exit, with no server and no
+display. Set `DARTSCAPE_SHOT=<file.png>` and run `DartScape.Client.exe --cache
+assets\cache317`; optional switches: `DARTSCAPE_AT=x,y`, `DARTSCAPE_ANGLE` in
+degrees, `DARTSCAPE_ZOOM`, `DARTSCAPE_ACTION`, `DARTSCAPE_UI` (`options`,
+`pause`, `menu`, `login`), `DARTSCAPE_OVERLAY` (`hover`, `path`, `marker`,
+`blocked`, `entity`), and `DARTSCAPE_POSE` (`walk`, `run`) with
+`DARTSCAPE_INTERP` for the walk-cycle phase.
 
 ## The pipeline
 

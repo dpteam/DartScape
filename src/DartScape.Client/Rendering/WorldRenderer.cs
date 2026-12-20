@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using DartScape.Client.Controls;
+using DartScape.Game;
 
 namespace DartScape.Client.Rendering
 {
@@ -36,6 +38,9 @@ namespace DartScape.Client.Rendering
         private readonly List<VisibleTile> _visible = new List<VisibleTile>(1024);
         private static readonly Comparison<VisibleTile> TileOrder = CompareTiles;
 
+        /// <summary>Last screen-facing of the local player, kept for near-vertical steps.</summary>
+        private int _localFacing = 1;
+
         public WorldRenderer(FontRenderer text)
         {
             _text = text;
@@ -45,6 +50,13 @@ namespace DartScape.Client.Rendering
         /// <summary>Draws the scene.</summary>
         public void Draw(Framebuffer target, ClientWorld world, int viewX, int viewY, int viewWidth, int viewHeight,
             double interpolation)
+        {
+            Draw(target, world, viewX, viewY, viewWidth, viewHeight, interpolation, null);
+        }
+
+        /// <summary>Draws the scene with hover, click marker and path feedback on top.</summary>
+        public void Draw(Framebuffer target, ClientWorld world, int viewX, int viewY, int viewWidth, int viewHeight,
+            double interpolation, WorldOverlay overlay)
         {
             if (target == null || world == null) return;
 
@@ -60,15 +72,16 @@ namespace DartScape.Client.Rendering
             // makes the entire world lurch once per tick even when the player is drawn smoothly.
             // Its height comes from the same projection builder so the view never tilts when
             // the camera turns: the player stays in the centre of the screen at any angle.
-            double cameraX = world.MySmoothX;
-            double cameraY = world.MySmoothY;
+            // When a camera controller is driving it, its focus also carries the look-ahead.
+            double cameraX = world.CameraFollow ? world.CameraX : world.MySmoothX;
+            double cameraY = world.CameraFollow ? world.CameraY : world.MySmoothY;
             double scale = world.CameraZoom > 0 ? world.CameraZoom : 1.0;
 
             IsoProjection projection = IsoProjection.Create(viewX, viewY, viewWidth, viewHeight,
                 cameraX, cameraY, world.CameraAngle, scale);
             LastProjection = projection;
 
-            List<EntityDrawable> entities = CollectEntities(world, interpolation);
+            List<EntityDrawable> entities = CollectEntities(world, interpolation, projection.Angle);
 
             // --- candidate tiles -------------------------------------------------
             // With a continuous camera angle the view-space grid is no longer aligned with
@@ -136,6 +149,13 @@ namespace DartScape.Client.Rendering
                 DrawTile(target, world, projection, _visible[i], entities);
             }
 
+            // Hover, click marker and route dots sit on top of the terrain and entities:
+            // they are interface feedback, not part of the scene, so nothing may occlude them.
+            if (overlay != null)
+            {
+                DrawOverlay(target, world, projection, overlay);
+            }
+
             target.ResetClip();
         }
 
@@ -159,11 +179,12 @@ namespace DartScape.Client.Rendering
             public int X00, Y00, X10, Y10, X01, Y01, X11, Y11;
         }
 
-        /// <summary>Collects players and NPCs with their interpolated world position.</summary>
-        private static List<EntityDrawable> CollectEntities(ClientWorld world, double localInterpolation)
+        /// <summary>Collects players and NPCs with their interpolated world position and pose.</summary>
+        private List<EntityDrawable> CollectEntities(ClientWorld world, double localInterpolation, double angle)
         {
             var list = new List<EntityDrawable>(48);
             long now = DartScape.Core.TimeUtil.MonotonicMs();
+            double clockSeconds = now / 1000.0;
 
             for (int i = 0; i < world.Npcs.Length; i++)
             {
@@ -174,12 +195,21 @@ namespace DartScape.Client.Rendering
                 // Interpolating a remote entity with our tick phase makes it slide backwards
                 // whenever the two phases disagree, which is the jitter that was visible.
                 double f = ClientWorld.EntityInterpolation(npc.MoveStartedMs, now);
+                bool moving = f < 1.0 && (npc.LastX != npc.X || npc.LastY != npc.Y);
+
+                // NPCs have no cache-side facing of their own; the screen direction of the
+                // step is the best signal available and it is flipped only past the dead band.
+                if (npc.LastX != npc.X || npc.LastY != npc.Y)
+                {
+                    npc.VisualFacing = FacingFor(npc.X - npc.LastX, npc.Y - npc.LastY, angle, npc.VisualFacing);
+                }
 
                 list.Add(new EntityDrawable
                 {
                     Npc = npc,
                     WorldX = npc.LastX + (npc.X - npc.LastX) * f,
-                    WorldY = npc.LastY + (npc.Y - npc.LastY) * f
+                    WorldY = npc.LastY + (npc.Y - npc.LastY) * f,
+                    Pose = PlayerAnimator.Compute(f, moving, false, clockSeconds, npc.VisualFacing)
                 });
             }
 
@@ -190,19 +220,72 @@ namespace DartScape.Client.Rendering
 
                 // The local player uses the tick fraction supplied by the caller, because its
                 // steps are driven locally and that fraction is in phase with them.
-                double f = player.IsLocal
+                bool local = player.IsLocal;
+                double f = local
                     ? localInterpolation
                     : ClientWorld.EntityInterpolation(player.MoveStartedMs, now);
+
+                bool moving;
+                bool running;
+                int facing;
+
+                if (local)
+                {
+                    moving = world.IsLocalWalking;
+                    running = moving && world.RunEnabled && world.RunEnergy > 0;
+
+                    if (moving && (player.X != player.LastX || player.Y != player.LastY))
+                    {
+                        _localFacing = FacingFor(player.X - player.LastX, player.Y - player.LastY, angle, _localFacing);
+                    }
+                    else if (!moving && world.FaceTargetX != int.MinValue)
+                    {
+                        // A click that started an interaction turns the character towards what
+                        // it clicked, without walking off the tile it is standing on.
+                        int tx = world.FaceTargetX - player.X;
+                        int ty = world.FaceTargetY - player.Y;
+
+                        if (tx != 0 || ty != 0)
+                        {
+                            _localFacing = FacingFor(tx, ty, angle, _localFacing);
+                        }
+                    }
+
+                    facing = _localFacing;
+                }
+                else
+                {
+                    moving = f < 1.0 && (player.LastX != player.X || player.LastY != player.Y);
+
+                    if (player.LastX != player.X || player.LastY != player.Y)
+                    {
+                        player.VisualFacing = FacingFor(player.X - player.LastX, player.Y - player.LastY, angle, player.VisualFacing);
+                    }
+
+                    running = false;
+                    facing = player.VisualFacing;
+                }
 
                 list.Add(new EntityDrawable
                 {
                     Player = player,
                     WorldX = player.LastX + (player.X - player.LastX) * f,
-                    WorldY = player.LastY + (player.Y - player.LastY) * f
+                    WorldY = player.LastY + (player.Y - player.LastY) * f,
+                    Pose = PlayerAnimator.Compute(f, moving, running, clockSeconds, facing)
                 });
             }
 
             return list;
+        }
+
+        /// <summary>Screen-space facing of a world step at the current camera angle.</summary>
+        private static int FacingFor(int worldDx, int worldDy, double angle, int previous)
+        {
+            double vx, vy;
+            IsoProjection.Rotate(worldDx, worldDy, angle, out vx, out vy);
+
+            // On-screen horizontal component: the isometric x axis leans by (vx - vy).
+            return PlayerAnimator.ChooseFacing(vx - vy, previous);
         }
 
         private void DrawTile(Framebuffer target, ClientWorld world, IsoProjection projection,
@@ -265,12 +348,13 @@ namespace DartScape.Client.Rendering
             PropInfo prop;
             if (Terrain.TryGetProp(tileX, tileY, out prop))
             {
+                if (prop.Kind == PropKind.Wall || (prop.Walls != null && prop.Walls.Count > 0))
+                {
+                    DrawWall(target, prop, tileX, tileY, x00, y00, x10, y10, x01, y01, x11, y11, scale);
+                }
+
                 switch (prop.Kind)
                 {
-                    case PropKind.Wall:
-                        DrawWall(target, prop, tileX, tileY, x00, y00, x10, y10, x01, y01, x11, y11, scale);
-                        break;
-
                     case PropKind.Tree:
                         DrawTree(target, centreX, centreY, tileX, tileY, scale);
                         break;
@@ -300,8 +384,8 @@ namespace DartScape.Client.Rendering
                 projection.Project(entity.WorldX, entity.WorldY,
                     Terrain.SmoothHeight(entity.WorldX, entity.WorldY), out ex, out ey);
 
-                if (entity.Player != null) DrawPlayer(target, entity.Player, ex, ey, scale);
-                else DrawNpc(target, entity.Npc, ex, ey, scale);
+                if (entity.Player != null) DrawPlayer(target, entity.Player, ex, ey, scale, entity.Pose);
+                else DrawNpc(target, entity.Npc, ex, ey, scale, entity.Pose);
 
                 // Record where it landed, so a click can hit the sprite rather than the tile
                 // under it. The sprite stands up from the tile, so on a slope its head is many
@@ -414,26 +498,95 @@ namespace DartScape.Client.Rendering
             // the middle of the river, which is far worse than omitting it.
             if (Terrain.IsWater(tileX, tileY)) return;
 
-            int rotation = prop.Rotation;
+            if (prop.Walls != null && prop.Walls.Count > 0)
+            {
+                for (int i = 0; i < prop.Walls.Count; i++)
+                {
+                    DrawWallPiece(target, prop.Walls[i], x00, y00, x10, y10, x01, y01, x11, y11, scale);
+                }
 
+                return;
+            }
+
+            // Fallback for a PropInfo built by hand without the Walls list.
+            DrawWallPiece(target,
+                new WallPiece { Type = prop.ObjectType, Rotation = prop.Rotation, Solid = true },
+                x00, y00, x10, y10, x01, y01, x11, y11, scale);
+        }
+
+        /// <summary>
+        /// Draws one wall object according to its config type and face.
+        /// </summary>
+        /// <remarks>
+        /// The edge table lives in <see cref="WallGeometry"/> and mirrors
+        /// <c>CollisionMap.MarkWall</c>: type 0 is one tile edge, type 2 is two adjacent
+        /// edges, and types 1 and 3 are a diagonal across the tile. This is what keeps a
+        /// drawn wall on the same edge the player cannot walk through.
+        /// </remarks>
+        private void DrawWallPiece(Framebuffer target, WallPiece piece,
+            int x00, int y00, int x10, int y10, int x01, int y01, int x11, int y11, double scale)
+        {
+            int rotation = piece.Rotation & 3;
+
+            switch (piece.Type)
+            {
+                case 0:
+                    DrawWallEdge(target, WallGeometry.StraightWallEdge(rotation), rotation,
+                        x00, y00, x10, y10, x01, y01, x11, y11, scale);
+                    break;
+
+                case 2:
+                {
+                    WallEdge first, second;
+                    WallGeometry.DoubleWallEdges(rotation, out first, out second);
+
+                    DrawWallEdge(target, first, rotation,
+                        x00, y00, x10, y10, x01, y01, x11, y11, scale);
+                    DrawWallEdge(target, second, (rotation + 1) & 3,
+                        x00, y00, x10, y10, x01, y01, x11, y11, scale);
+                    break;
+                }
+
+                case 1:
+                case 3:
+                    DrawDiagonalWall(target, WallGeometry.DiagonalWallEdge(rotation), rotation,
+                        x00, y00, x10, y10, x01, y01, x11, y11, scale);
+                    break;
+            }
+        }
+
+        private void DrawWallEdge(Framebuffer target, WallEdge edge, int edgeRotation,
+            int x00, int y00, int x10, int y10, int x01, int y01, int x11, int y11, double scale)
+        {
+            int ax, ay, bx, by;
+            CornerScreen(edge.A, x00, y00, x10, y10, x01, y01, x11, y11, out ax, out ay);
+            CornerScreen(edge.B, x00, y00, x10, y10, x01, y01, x11, y11, out bx, out by);
+
+            // Face lighting keyed to the world edge rather than the object rotation: the
+            // south edge catches the light, the north edge is in shadow and the side edges
+            // sit between. A corner therefore keeps the same contrast at any camera angle.
+            double shade = edgeRotation == 3 ? 0.02 : edgeRotation == 1 ? -0.18 : -0.08;
+
+            DrawWallQuad(target, ax, ay, bx, by, shade, scale);
+        }
+
+        private void DrawDiagonalWall(Framebuffer target, WallEdge edge, int rotation,
+            int x00, int y00, int x10, int y10, int x01, int y01, int x11, int y11, double scale)
+        {
+            int ax, ay, bx, by;
+            CornerScreen(edge.A, x00, y00, x10, y10, x01, y01, x11, y11, out ax, out ay);
+            CornerScreen(edge.B, x00, y00, x10, y10, x01, y01, x11, y11, out bx, out by);
+
+            double shade = (rotation & 1) == 0 ? -0.04 : -0.14;
+
+            DrawWallQuad(target, ax, ay, bx, by, shade, scale);
+        }
+
+        private void DrawWallQuad(Framebuffer target, int ax, int ay, int bx, int by, double shade, double scale)
+        {
             // Wall height in pixels. Low on purpose: without object models a tall slab reads as
             // a floating panel rather than masonry, and it hides the floor behind it.
             int wallPixels = Math.Max(2, (int)Math.Round(18 * scale));
-
-            int ax, ay, bx, by;
-
-            switch (rotation & 3)
-            {
-                case 0: ax = x00; ay = y00; bx = x01; by = y01; break;   // west edge
-                case 1: ax = x00; ay = y00; bx = x10; by = y10; break;   // south edge
-                case 2: ax = x10; ay = y10; bx = x11; by = y11; break;   // east edge
-                default: ax = x01; ay = y01; bx = x11; by = y11; break;  // north edge
-            }
-
-            // Face lighting: the two edges facing the viewer are lit, the far ones are not.
-            // The contrast between adjacent faces is what makes a corner read as a corner.
-            int face = rotation & 3;
-            double shade = face == 1 ? 0.02 : face == 3 ? -0.18 : -0.08;
 
             int colour = Terrain.Shade(0x7E7466, shade);
             int cap = Terrain.Shade(colour, 0.14);
@@ -445,16 +598,28 @@ namespace DartScape.Client.Rendering
             // Top face, inset by a couple of pixels so the wall reads as having thickness. A
             // wall drawn as a single flat quad looks like a beam no matter how it is coloured.
             int thickness = Math.Max(1, (int)Math.Round(3 * scale));
-            int capColour = cap;
 
             target.FillQuad(ax, ay - wallPixels, bx, by - wallPixels,
-                bx, by - wallPixels - thickness, ax, ay - wallPixels - thickness, capColour);
+                bx, by - wallPixels - thickness, ax, ay - wallPixels - thickness, cap);
 
             // Base and end seams. The base grounds the wall; the seams stop two segments
             // reading as one long slab.
             DrawLine(target, ax, ay, bx, by, dark);
             DrawLine(target, ax, ay, ax, ay - wallPixels, dark);
             DrawLine(target, bx, by, bx, by - wallPixels, dark);
+        }
+
+        /// <summary>Projects a <see cref="WallGeometry"/> corner index to the tile's screen corners.</summary>
+        private static void CornerScreen(int corner, int x00, int y00, int x10, int y10,
+            int x01, int y01, int x11, int y11, out int x, out int y)
+        {
+            switch (corner)
+            {
+                case WallGeometry.SouthWest: x = x00; y = y00; break;
+                case WallGeometry.SouthEast: x = x10; y = y10; break;
+                case WallGeometry.NorthWest: x = x01; y = y01; break;
+                default: x = x11; y = y11; break;
+            }
         }
 
         /// <summary>
@@ -567,9 +732,9 @@ namespace DartScape.Client.Rendering
                 Math.Max(1, size - Scaled(3, scale)), Math.Max(1, size / 3), Framebuffer.Rgb(134, 134, 140));
         }
 
-        private void DrawPlayer(Framebuffer target, ClientPlayer player, int cx, int cy, double scale)
+        private void DrawPlayer(Framebuffer target, ClientPlayer player, int cx, int cy, double scale, PlayerPose pose)
         {
-            DrawHumanoid(target, cx, cy, player.Colours, player.EquipmentIds, player.Skulled, player.IsLocal, scale);
+            DrawHumanoid(target, cx, cy, player.Colours, player.EquipmentIds, player.Skulled, player.IsLocal, scale, pose);
 
             string label = player.Name;
             if (player.CombatLevel > 0) label = player.Name + " (" + player.CombatLevel + ")";
@@ -584,14 +749,14 @@ namespace DartScape.Client.Rendering
             DrawHitBar(target, player.Hitpoints, player.MaxHitpoints, player.DamageToShow, cx, cy - Scaled(64, scale));
         }
 
-        private void DrawNpc(Framebuffer target, ClientNpc npc, int cx, int cy, double scale)
+        private void DrawNpc(Framebuffer target, ClientNpc npc, int cx, int cy, double scale, PlayerPose pose)
         {
             int body = npc.CombatLevel <= 0 ? Framebuffer.Rgb(150, 160, 170)
                 : npc.CombatLevel < 20 ? Framebuffer.Rgb(126, 168, 112)
                 : npc.CombatLevel < 60 ? Framebuffer.Rgb(190, 160, 92)
                 : Framebuffer.Rgb(190, 96, 84);
 
-            DrawHumanoid(target, cx, cy, null, null, false, false, scale, body);
+            DrawHumanoid(target, cx, cy, null, null, false, false, scale, pose, body);
 
             string label = npc.Name;
             if (npc.CombatLevel > 0) label = npc.Name + " (" + npc.CombatLevel + ")";
@@ -609,16 +774,20 @@ namespace DartScape.Client.Rendering
         /// Without model data this is the honest option, and it carries what a player needs —
         /// who, friend or foe, what they are wearing — without pretending to be a 3D render.
         /// The shape is deliberately chunky so it reads at a glance in a crowded scene.
+        /// The pose drives the stride, arm swing, body bob and facing, so the character reads
+        /// as walking or running rather than sliding rigidly.
         /// </remarks>
         private void DrawHumanoid(Framebuffer target, int cx, int baseY, int[] colours, int[] equipment,
-            bool skulled, bool isLocal, double scale, int? overrideBody = null)
+            bool skulled, bool isLocal, double scale, PlayerPose pose, int? overrideBody = null)
         {
             int height = Scaled(46, scale);
             int bodyWidth = Math.Max(4, Scaled(16, scale));
             int headRadius = Math.Max(2, Scaled(6, scale));
+            int facing = pose.Facing < 0 ? -1 : 1;
 
             int top = baseY - height;
 
+            // Ground shadow stays planted while the body moves above it.
             target.FillDiamond(cx, baseY, Scaled(9, scale), Scaled(4, scale), Framebuffer.Argb(105, 0, 0, 0));
 
             int torso = overrideBody ?? (colours != null ? Palette.Part(Palette.Torso, colours[1]) : Framebuffer.Rgb(92, 112, 152));
@@ -631,42 +800,84 @@ namespace DartScape.Client.Rendering
             int legOffset = Math.Max(1, Scaled(6, scale));
             int legGap = Math.Max(1, Scaled(2, scale));
 
-            // Legs, with a dark seam between them.
-            target.FillRect(cx - legOffset, top + height - legHeight, legWidth, legHeight, legs);
-            target.FillRect(cx + legOffset - legWidth + 1, top + height - legHeight, legWidth, legHeight, legs);
+            // Animated offsets, all in zoomed pixels so the pose reads the same at 70% and 160%.
+            int bob = (int)Math.Round(pose.BodyBob * 2.2 * scale);
+            int breath = pose.Moving ? 0 : (int)Math.Round(pose.Breath * 1.2 * scale);
+            int stride = (int)Math.Round(pose.LegSwing * 2.5 * scale);
+            int legLiftA = (int)Math.Round(Math.Max(0, pose.LegSwing) * 3.5 * scale);
+            int legLiftB = (int)Math.Round(Math.Max(0, -pose.LegSwing) * 3.5 * scale);
+            int armSwing = (int)Math.Round(pose.ArmSwing * 3.0 * scale);
+
+            // Legs, with a dark seam between them. The swinging leg lifts and shifts into the
+            // stride while the other plants; that alternation is what makes walking read.
+            int legAY = top + height - legHeight - legLiftA;
+            int legBY = top + height - legHeight - legLiftB;
+            target.FillRect(cx - legOffset + stride * facing, legAY, legWidth, legHeight, legs);
+            target.FillRect(cx + legOffset - legWidth + 1 - stride * facing, legBY, legWidth, legHeight, legs);
             target.FillRect(cx - legGap / 2, top + height - legHeight, legGap, legHeight, Terrain.Shade(legs, -0.38));
 
-            // Torso, with a darker right side so it reads as a cylinder.
-            int torsoTop = top + Scaled(15, scale);
-            int torsoHeight = Math.Max(4, Scaled(21, scale));
+            // Torso, with a darker side so it reads as a cylinder. Breathing swells it while
+            // idle; the bob lifts it with the stride.
+            int torsoTop = top + Scaled(15, scale) - bob;
+            int torsoHeight = Math.Max(4, Scaled(21, scale) + breath);
             int torsoShade = Math.Max(1, Scaled(5, scale));
             target.FillRect(cx - bodyWidth / 2, torsoTop, bodyWidth, torsoHeight, torso);
             target.FillRect(cx + bodyWidth / 2 - torsoShade, torsoTop, torsoShade, torsoHeight, Terrain.Shade(torso, -0.24));
 
-            // Arms.
+            // Arms swing in opposition to each other and to the legs. The near arm (on the
+            // facing side) is shaded.
             int armWidth = Math.Max(1, Scaled(4, scale));
             int armHeight = Math.Max(2, Scaled(15, scale));
-            target.FillRect(cx - bodyWidth / 2 - armWidth, torsoTop + 1, armWidth, armHeight, skin);
-            target.FillRect(cx + bodyWidth / 2, torsoTop + 1, armWidth, armHeight, Terrain.Shade(skin, -0.16));
+            int leftArmX = cx - bodyWidth / 2 - armWidth;
+            int rightArmX = cx + bodyWidth / 2;
 
-            // Head and hair.
-            target.FillCircle(cx, top + Scaled(8, scale), headRadius, skin);
-            target.FillRect(cx - headRadius, top + Scaled(2, scale), headRadius * 2, Math.Max(1, Scaled(5, scale)), hair);
+            if (facing > 0)
+            {
+                target.FillRect(leftArmX, torsoTop + 1 + armSwing, armWidth, armHeight, skin);
+                target.FillRect(rightArmX, torsoTop + 1 - armSwing, armWidth, armHeight, Terrain.Shade(skin, -0.16));
+            }
+            else
+            {
+                target.FillRect(rightArmX, torsoTop + 1 + armSwing, armWidth, armHeight, skin);
+                target.FillRect(leftArmX, torsoTop + 1 - armSwing, armWidth, armHeight, Terrain.Shade(skin, -0.16));
+            }
 
-            // Weapon at the right hand.
+            // Head and hair. A small lean into the facing direction and a single dark eye make
+            // which way the character is looking readable at a glance.
+            int headX = cx + facing * Math.Max(1, Scaled(1, scale));
+            int headCy = top + Scaled(8, scale) - bob + (pose.Moving ? 0 : breath / 2);
+            target.FillCircle(headX, headCy, headRadius, skin);
+            target.FillRect(headX - headRadius, headCy - headRadius, headRadius * 2, Math.Max(1, Scaled(5, scale)), hair);
+            target.FillRect(headX + facing * Math.Max(1, headRadius - Math.Max(2, Scaled(2, scale))), headCy - 1,
+                Math.Max(1, Scaled(1, scale)), Math.Max(1, Scaled(2, scale)), Framebuffer.Rgb(30, 26, 24));
+
+            // Weapon in the leading hand. It follows the bob and the arm swing so the blade
+            // does not stay frozen while the arm below it moves.
             if (equipment != null && equipment.Length > 3 && equipment[3] > 0)
             {
-                target.FillRect(cx + bodyWidth / 2 + Scaled(3, scale), top + Scaled(3, scale),
-                    Math.Max(1, Scaled(2, scale)), Math.Max(3, Scaled(24, scale)), Framebuffer.Rgb(198, 204, 214));
-                target.FillRect(cx + bodyWidth / 2 + Scaled(2, scale), top + Scaled(22, scale),
-                    Math.Max(2, Scaled(4, scale)), Math.Max(1, Scaled(3, scale)), Framebuffer.Rgb(118, 88, 48));
+                int weaponWidth = Math.Max(1, Scaled(2, scale));
+                int weaponHeight = Math.Max(3, Scaled(24, scale));
+                int weaponDy = -bob - armSwing;
+                int weaponX = facing > 0
+                    ? cx + bodyWidth / 2 + Scaled(3, scale)
+                    : cx - bodyWidth / 2 - Scaled(3, scale) - weaponWidth;
+
+                target.FillRect(weaponX, top + Scaled(3, scale) + weaponDy, weaponWidth, weaponHeight,
+                    Framebuffer.Rgb(198, 204, 214));
+
+                int hiltX = facing > 0
+                    ? cx + bodyWidth / 2 + Scaled(2, scale)
+                    : cx - bodyWidth / 2 - Scaled(2, scale) - Math.Max(2, Scaled(4, scale));
+
+                target.FillRect(hiltX, top + Scaled(22, scale) + weaponDy, Math.Max(2, Scaled(4, scale)),
+                    Math.Max(1, Scaled(3, scale)), Framebuffer.Rgb(118, 88, 48));
             }
 
             if (skulled)
             {
-                target.FillRect(cx - Scaled(4, scale), top + Scaled(5, scale), Math.Max(1, Scaled(3, scale)),
+                target.FillRect(cx - Scaled(4, scale), top + Scaled(5, scale) - bob, Math.Max(1, Scaled(3, scale)),
                     Math.Max(1, Scaled(3, scale)), Framebuffer.Rgb(222, 44, 44));
-                target.FillRect(cx + Scaled(2, scale), top + Scaled(5, scale), Math.Max(1, Scaled(3, scale)),
+                target.FillRect(cx + Scaled(2, scale), top + Scaled(5, scale) - bob, Math.Max(1, Scaled(3, scale)),
                     Math.Max(1, Scaled(3, scale)), Framebuffer.Rgb(222, 44, 44));
             }
 
@@ -674,6 +885,184 @@ namespace DartScape.Client.Rendering
             {
                 target.FillDiamond(cx, baseY + Scaled(1, scale), Scaled(8, scale), Scaled(3, scale),
                     Framebuffer.Argb(150, 255, 232, 120));
+            }
+        }
+
+        /// <summary>
+        /// Draws the interaction overlay: predicted route dots, the hovered tile diamond, a
+        /// ring around the hovered entity and the pulsing click marker.
+        /// </summary>
+        private void DrawOverlay(Framebuffer target, ClientWorld world, IsoProjection projection, WorldOverlay overlay)
+        {
+            double scale = projection.Scale > 0 ? projection.Scale : 1.0;
+
+            // --- predicted route ------------------------------------------------
+            // One dot per queued tile, fading with distance so the near part of the path
+            // reads strongest and a long run does not paint a solid line across the screen.
+            List<Position> path = overlay.Path;
+            if (path != null && path.Count > 0)
+            {
+                int max = Math.Min(path.Count, 32);
+
+                for (int i = 0; i < max; i++)
+                {
+                    Position tile = path[i];
+                    double h = Terrain.SmoothHeight(tile.X + 0.5, tile.Y + 0.5);
+
+                    int sx, sy;
+                    projection.Project(tile.X + 0.5, tile.Y + 0.5, h, out sx, out sy);
+
+                    int fade = 235 - i * 6;
+                    if (fade < 70) fade = 70;
+
+                    int radius = Math.Max(1, Scaled(2, scale));
+                    target.FillCircle(sx, sy + Math.Max(1, Scaled(1, scale)), radius + 1, Framebuffer.Argb(fade / 2, 0, 0, 0));
+                    target.FillCircle(sx, sy, radius, Framebuffer.Argb(fade, 255, 226, 130));
+                }
+            }
+
+            // --- hovered tile ---------------------------------------------------
+            if (overlay.HoverVisible)
+            {
+                int tx = overlay.HoverTileX;
+                int ty = overlay.HoverTileY;
+
+                int ax, ay, bx, by, cx, cy, dx, dy;
+                projection.Project(tx, ty, Terrain.CornerHeight(tx, ty), out ax, out ay);
+                projection.Project(tx + 1, ty, Terrain.CornerHeight(tx + 1, ty), out bx, out by);
+                projection.Project(tx + 1, ty + 1, Terrain.CornerHeight(tx + 1, ty + 1), out cx, out cy);
+                projection.Project(tx, ty + 1, Terrain.CornerHeight(tx, ty + 1), out dx, out dy);
+
+                int r = overlay.HoverBlocked ? 255 : 120;
+                int g = overlay.HoverBlocked ? 84 : 245;
+                int b = overlay.HoverBlocked ? 84 : 140;
+
+                // Soft fill plus a crisp outline: the fill reads over busy grass, the outline
+                // pins the exact tile even at 70% zoom.
+                target.FillQuad(ax, ay, bx, by, cx, cy, dx, dy, Framebuffer.Argb(42, r, g, b));
+
+                int edge = Framebuffer.Argb(225, r, g, b);
+                DrawBlendLine(target, ax, ay, bx, by, edge);
+                DrawBlendLine(target, bx, by, cx, cy, edge);
+                DrawBlendLine(target, cx, cy, dx, dy, edge);
+                DrawBlendLine(target, dx, dy, ax, ay, edge);
+            }
+
+            // --- hovered entity ring at the feet ----------------------------------
+            if (overlay.HoverEntity != null)
+            {
+                ClientNpc npc = overlay.HoverEntity as ClientNpc;
+                ClientPlayer player = npc == null ? overlay.HoverEntity as ClientPlayer : null;
+
+                if (npc != null || player != null)
+                {
+                    double px, py;
+                    if (npc != null)
+                    {
+                        px = npc.X + npc.Size * 0.5;
+                        py = npc.Y + npc.Size * 0.5;
+                    }
+                    else
+                    {
+                        px = player.X + 0.5;
+                        py = player.Y + 0.5;
+                    }
+
+                    int ex, ey;
+                    projection.Project(px, py, Terrain.SmoothHeight(px, py), out ex, out ey);
+                    ey += Math.Max(1, Scaled(1, scale));
+
+                    int rx = Scaled(npc != null && npc.Size > 1 ? 15 : 11, scale);
+                    int ry = Math.Max(2, rx / 2);
+
+                    DrawRing(target, ex, ey, rx, ry, Framebuffer.Argb(235, 255, 248, 180), 2);
+                }
+            }
+
+            // --- click marker -----------------------------------------------------
+            if (overlay.MarkerVisible)
+            {
+                double t = overlay.MarkerAgeSeconds / InteractionController.MarkerLifetimeSeconds;
+                if (t < 0) t = 0;
+                if (t > 1) t = 1;
+
+                double px = overlay.MarkerTileX + 0.5;
+                double py = overlay.MarkerTileY + 0.5;
+
+                int sx, sy;
+                projection.Project(px, py, Terrain.SmoothHeight(px, py), out sx, out sy);
+
+                double eased = 1.0 - (1.0 - t) * (1.0 - t);
+                int fade = (int)Math.Round(255 * (1.0 - t * 0.85));
+                if (fade < 0) fade = 0;
+
+                int g = overlay.MarkerBlocked ? 72 : 230;
+                int b = overlay.MarkerBlocked ? 72 : 120;
+
+                int rx = Scaled((int)Math.Round(5 + eased * 12), scale);
+                int ry = Math.Max(2, rx / 2);
+
+                DrawRing(target, sx, sy, rx, ry, Framebuffer.Argb(fade, 255, g, b), 2);
+
+                if (overlay.MarkerBlocked)
+                {
+                    // An unreachable click is not silence: the tile gets a red cross that
+                    // shrinks nothing and pulses with the ring, clear enough to say "no".
+                    int arm = Math.Max(3, Scaled(5, scale));
+                    int cross = Framebuffer.Argb(Math.Min(255, fade + 20), 255, 60, 60);
+
+                    DrawBlendLine(target, sx - arm, sy - arm, sx + arm, sy + arm, cross);
+                    DrawBlendLine(target, sx - arm, sy + arm, sx + arm, sy - arm, cross);
+                    DrawBlendLine(target, sx - arm + 1, sy - arm, sx + arm + 1, sy + arm, cross);
+                    DrawBlendLine(target, sx - arm + 1, sy + arm, sx + arm + 1, sy - arm, cross);
+                }
+                else
+                {
+                    int dot = Math.Max(2, Scaled(2, scale));
+                    target.FillCircle(sx, sy, dot, Framebuffer.Argb(Math.Min(255, fade + 20), 255, g, b));
+                }
+            }
+        }
+
+        /// <summary>Draws an outlined ellipse as a closed ring, one pixel or two thick.</summary>
+        private static void DrawRing(Framebuffer target, int cx, int cy, int rx, int ry, int argb, int thickness)
+        {
+            const int Segments = 24;
+
+            int prevX = cx + rx, prevY = cy;
+
+            for (int i = 1; i <= Segments; i++)
+            {
+                double a = i * Math.PI * 2.0 / Segments;
+                int x = cx + (int)Math.Round(Math.Cos(a) * rx);
+                int y = cy + (int)Math.Round(Math.Sin(a) * ry);
+
+                DrawBlendLine(target, prevX, prevY, x, y, argb);
+                if (thickness > 1) DrawBlendLine(target, prevX, prevY + 1, x, y + 1, argb);
+
+                prevX = x;
+                prevY = y;
+            }
+        }
+
+        /// <summary>Draws a one-pixel blended line (Bresenham, alpha honoured per pixel).</summary>
+        private static void DrawBlendLine(Framebuffer target, int x0, int y0, int x1, int y1, int argb)
+        {
+            int dx = Math.Abs(x1 - x0);
+            int dy = Math.Abs(y1 - y0);
+            int sx = x0 < x1 ? 1 : -1;
+            int sy = y0 < y1 ? 1 : -1;
+            int err = dx - dy;
+
+            while (true)
+            {
+                target.BlendPixel(x0, y0, argb);
+
+                if (x0 == x1 && y0 == y1) break;
+
+                int e2 = err * 2;
+                if (e2 > -dy) { err -= dy; x0 += sx; }
+                if (e2 < dx) { err += dx; y0 += sy; }
             }
         }
 
@@ -787,16 +1176,46 @@ namespace DartScape.Client.Rendering
 
             // Compass: the world's north direction in map space. It must use the same Rotate
             // as the dots above, otherwise the letter points opposite to the map it sits on
-            // after a rotation.
-            double nvx, nvy;
-            IsoProjection.Rotate(0, -1, angle, out nvx, out nvy);
-            int nx = (int)Math.Round(nvx * (centre - 10));
-            int ny = (int)Math.Round(nvy * (centre - 10));
+            // after a rotation. It sits on a dark disc so it stays legible over pale sand
+            // and is obviously a control that can be clicked to face north.
+            int nx, ny;
+            MinimapCompassPosition(angle, size, out nx, out ny);
 
+            target.FillCircle(x + centre + nx, y + centre + ny, 8, Framebuffer.Argb(190, 18, 22, 30));
             _text.DrawCentred(target, "N", x + centre + nx - 6, y + centre + ny - 6,
-                12, unchecked((int)0xFFFFFFFF), FontRenderer.Size.Small);
+                12, unchecked((int)0xFFFFD24A), FontRenderer.Size.Small);
 
             target.DrawRect(x, y, size, size, Framebuffer.Rgb(170, 160, 120));
+        }
+
+        /// <summary>Offset of the north compass from the minimap centre, in pixels.</summary>
+        public static void MinimapCompassPosition(double angle, int size, out int offsetX, out int offsetY)
+        {
+            int centre = size / 2;
+
+            double nvx, nvy;
+            IsoProjection.Rotate(0, -1, angle, out nvx, out nvy);
+
+            offsetX = (int)Math.Round(nvx * (centre - 10));
+            offsetY = (int)Math.Round(nvy * (centre - 10));
+        }
+
+        /// <summary>
+        /// True when a canvas point is on the minimap's compass button (click = face north).
+        /// </summary>
+        public static bool MinimapCompassHit(ClientWorld world, int x, int y, int size,
+            int pointX, int pointY)
+        {
+            if (world == null) return false;
+            if (pointX < x || pointY < y || pointX >= x + size || pointY >= y + size) return false;
+
+            int nx, ny;
+            MinimapCompassPosition(world.CameraAngle, size, out nx, out ny);
+
+            int dx = pointX - (x + size / 2 + nx);
+            int dy = pointY - (y + size / 2 + ny);
+
+            return dx * dx + dy * dy <= 12 * 12;
         }
 
         /// <summary>Pixels per tile in the minimap of the given size.</summary>
@@ -852,6 +1271,7 @@ namespace DartScape.Client.Rendering
             public ClientNpc Npc;
             public double WorldX;
             public double WorldY;
+            public PlayerPose Pose;
         }
     }
 }

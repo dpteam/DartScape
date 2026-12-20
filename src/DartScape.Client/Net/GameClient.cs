@@ -754,10 +754,41 @@ namespace DartScape.Client.Net
         /// per-tile path.
         /// </para>
         /// </remarks>
-        public void WalkTo(int worldX, int worldY)
+        /// <summary>
+        /// Checks whether the local player could walk to a tile right now.
+        /// </summary>
+        /// <remarks>
+        /// Used by the hover highlight so an unreachable tile is visibly marked before the
+        /// click, instead of the click vanishing into a silent pathfinder miss.
+        /// </remarks>
+        public bool CanReach(int worldX, int worldY)
         {
             ClientPlayer me = _world.Me;
-            if (me == null) return;
+            if (me == null) return false;
+
+            if (worldX == me.X && worldY == me.Y) return true;
+
+            EnsureCollision(me.X, me.Y);
+            if (_paths == null) return false;
+
+            Position from = new Position(me.X, me.Y, me.Plane);
+            Position to = new Position(worldX, worldY, me.Plane);
+
+            List<Position> found = _paths.Find(from, to, false);
+            if (found == null || found.Count == 0) return false;
+
+            Position last = found[found.Count - 1];
+            return last.X == worldX && last.Y == worldY;
+        }
+
+        /// <summary>
+        /// Sends a walk request: the path the client computed, in the original's format.
+        /// </summary>
+        /// <returns>True when a path was found and local prediction started.</returns>
+        public bool WalkTo(int worldX, int worldY)
+        {
+            ClientPlayer me = _world.Me;
+            if (me == null) return false;
 
             // Make sure the local collision window covers where the player is now.
             EnsureCollision(me.X, me.Y);
@@ -765,22 +796,22 @@ namespace DartScape.Client.Net
             Position from = new Position(me.X, me.Y, me.Plane);
             Position to = new Position(worldX, worldY, me.Plane);
 
-            if (from == to) return;
+            if (from == to) return false;
 
             List<Position> found = _paths != null ? _paths.Find(from, to) : null;
 
             // No path at all means nothing is reachable from here. Walking straight to the
             // clicked tile in that case would be a teleport across whatever is in the way, so
-            // the click is simply ignored — the same as clicking a tile you cannot see.
-            if (found == null || found.Count == 0) return;
+            // the click is simply ignored — the caller marks it unreachable instead.
+            if (found == null || found.Count == 0) return false;
 
             // Guard against a pathfinder result that does not start next to the player: a gap
             // there is a teleport, and the walk would look like a jump. This check belongs to
             // the per-tile path; collapsed corners can be many tiles from the player.
-            if (found[0].ChebyshevDistance(from) != 1) return;
+            if (found[0].ChebyshevDistance(from) != 1) return false;
 
             List<Position> waypoints = PathFinder.CollapseWaypoints(from, found);
-            if (waypoints.Count == 0) return;
+            if (waypoints.Count == 0) return false;
 
             int anchorX = waypoints[0].X;
             int anchorY = waypoints[0].Y;
@@ -807,6 +838,8 @@ namespace DartScape.Client.Net
                 buffer.WriteShortLE(anchorY);
                 buffer.WriteByteC(_world.RunEnabled ? 1 : 0);
             });
+
+            return true;
         }
 
         /// <summary>Sends a public chat message.</summary>

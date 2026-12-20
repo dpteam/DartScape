@@ -6,6 +6,7 @@ using System.Threading;
 using System.Windows.Forms;
 using DartScape.Client.Rendering;
 using DartScape.Core.Diagnostics;
+using DartScape.Game;
 
 namespace DartScape.Client
 {
@@ -289,20 +290,130 @@ namespace DartScape.Client
                     var renderer = new WorldRenderer(text);
                     var hud = new Hud(text);
 
+                    // Interface fixtures: DARTSCAPE_UI=options opens the Options tab,
+                    // =pause draws the game menu overlay, =menu draws a context menu,
+                    // =login draws the login screen on its own (no world state needed).
+                    // DARTSCAPE_ACTION sets the hover action shown in the top bar.
+                    string ui = Environment.GetEnvironmentVariable("DARTSCAPE_UI") ?? string.Empty;
+                    string actionText = Environment.GetEnvironmentVariable("DARTSCAPE_ACTION");
+
+                    if (ui == "login")
+                    {
+                        framebuffer.FillRect(0, 0, GameWindow.CanvasWidth, GameWindow.CanvasHeight,
+                            Framebuffer.Rgb(0, 0, 0));
+
+                        // The name is rendered with enough characters to show the caret and
+                        // cursor hint without pretending to hold a real session.
+                        hud.DrawLogin(framebuffer, GameWindow.CanvasWidth, GameWindow.CanvasHeight,
+                            "DartPower", "hunter2", "Welcome back.", false);
+
+                        framebuffer.SavePng(path);
+                        Console.WriteLine("Rendered " + path);
+                        return 0;
+                    }
+
                     int viewWidth = GameWindow.CanvasWidth - Hud.SidebarWidth;
                     int viewHeight = GameWindow.CanvasHeight - Hud.ChatHeight;
 
                     framebuffer.FillRect(0, 0, GameWindow.CanvasWidth, GameWindow.CanvasHeight,
                         Framebuffer.Rgb(20, 26, 20));
 
-                    // Interface fixtures: DARTSCAPE_UI=options opens the Options tab,
-                    // =pause draws the game menu overlay, =menu draws a context menu.
-                    // DARTSCAPE_ACTION sets the hover action shown in the top bar.
-                    string ui = Environment.GetEnvironmentVariable("DARTSCAPE_UI") ?? string.Empty;
-                    string actionText = Environment.GetEnvironmentVariable("DARTSCAPE_ACTION");
                     if (ui == "options") world.Tab = 5;
 
-                    renderer.Draw(framebuffer, world, 0, 0, viewWidth, viewHeight, 0.5);
+                    // Pose fixture: walk / run / idle put the local player mid-stride so the
+                    // animator can be inspected. DARTSCAPE_INTERP chooses where in the step the
+                    // sprite is frozen (0.25 shows the legs at full stride).
+                    double interp = 0.5;
+                    string interpText = Environment.GetEnvironmentVariable("DARTSCAPE_INTERP");
+                    double interpValue;
+                    if (!string.IsNullOrEmpty(interpText)
+                        && double.TryParse(interpText, NumberStyles.Float, CultureInfo.InvariantCulture, out interpValue))
+                    {
+                        if (interpValue < 0) interpValue = 0;
+                        if (interpValue > 1) interpValue = 1;
+                        interp = interpValue;
+                    }
+
+                    string pose = Environment.GetEnvironmentVariable("DARTSCAPE_POSE") ?? string.Empty;
+                    if (pose == "walk" || pose == "run")
+                    {
+                        if (pose == "run")
+                        {
+                            world.RunEnabled = true;
+                            world.RunEnergy = 8000;
+                        }
+
+                        // Two tiles so the player is genuinely mid-path, never at rest.
+                        world.SetLocalPath(new List<Position>
+                        {
+                            new Position(startX + 1, startY, 0),
+                            new Position(startX + 2, startY, 0)
+                        }, DartScape.Core.TimeUtil.MonotonicMs());
+                    }
+
+                    // Feedback fixture: DARTSCAPE_OVERLAY draws one of the interaction states —
+                    // hover / blocked / marker / blockedmarker / path / entity — on top of the
+                    // scene so the pixels can be inspected without a live cursor.
+                    WorldOverlay overlay = null;
+                    string overlayName = Environment.GetEnvironmentVariable("DARTSCAPE_OVERLAY") ?? string.Empty;
+
+                    if (overlayName.Length > 0)
+                    {
+                        overlay = new WorldOverlay();
+
+                        switch (overlayName)
+                        {
+                            case "hover":
+                                overlay.HoverVisible = true;
+                                overlay.HoverTileX = startX + 2;
+                                overlay.HoverTileY = startY - 1;
+                                overlay.HoverBlocked = false;
+                                break;
+
+                            case "blocked":
+                                overlay.HoverVisible = true;
+                                overlay.HoverTileX = startX + 2;
+                                overlay.HoverTileY = startY - 1;
+                                overlay.HoverBlocked = true;
+                                break;
+
+                            case "marker":
+                                overlay.MarkerVisible = true;
+                                overlay.MarkerTileX = startX + 2;
+                                overlay.MarkerTileY = startY + 2;
+                                overlay.MarkerBlocked = false;
+                                overlay.MarkerAgeSeconds = 0.25;
+                                break;
+
+                            case "blockedmarker":
+                                overlay.MarkerVisible = true;
+                                overlay.MarkerTileX = startX + 2;
+                                overlay.MarkerTileY = startY + 2;
+                                overlay.MarkerBlocked = true;
+                                overlay.MarkerAgeSeconds = 0.6;
+                                break;
+
+                            case "path":
+                                overlay.Path = new List<Position>
+                                {
+                                    new Position(startX + 1, startY, 0),
+                                    new Position(startX + 2, startY, 0),
+                                    new Position(startX + 3, startY, 0),
+                                    new Position(startX + 4, startY, 0),
+                                    new Position(startX + 5, startY - 1, 0)
+                                };
+                                break;
+
+                            case "entity":
+                                overlay.HoverVisible = true;
+                                overlay.HoverTileX = startX + 2;
+                                overlay.HoverTileY = startY - 1;
+                                overlay.HoverEntity = world.Npcs[100];
+                                break;
+                        }
+                    }
+
+                    renderer.Draw(framebuffer, world, 0, 0, viewWidth, viewHeight, interp, overlay);
                     LoginRect minimapBounds = Hud.MinimapBounds(viewWidth);
                     renderer.DrawMinimap(framebuffer, world, minimapBounds.X, minimapBounds.Y, minimapBounds.Width);
                     hud.Draw(framebuffer, world, GameWindow.CanvasWidth, GameWindow.CanvasHeight, null,

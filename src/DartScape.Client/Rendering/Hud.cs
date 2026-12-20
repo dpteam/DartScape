@@ -66,6 +66,26 @@ namespace DartScape.Client.Rendering
             };
         }
 
+        /// <summary>Diameter of the clickable run indicator orb.</summary>
+        public const int RunOrbSize = 36;
+
+        /// <summary>
+        /// Rectangle of the run indicator / toggle tucked under the minimap in the world view.
+        /// Shared by the renderer and the click handler, like every other control.
+        /// </summary>
+        public static LoginRect RunOrbBounds(int viewWidth)
+        {
+            LoginRect minimap = MinimapBounds(viewWidth);
+
+            return new LoginRect
+            {
+                X = minimap.X,
+                Y = minimap.Bottom + 6,
+                Width = 48,
+                Height = 54
+            };
+        }
+
         public Hud(FontRenderer text)
         {
             _text = text;
@@ -83,6 +103,46 @@ namespace DartScape.Client.Rendering
             DrawChatBox(target, world, 0, height - ChatHeight, width - SidebarWidth, ChatHeight);
             DrawSidebar(target, world, width - SidebarWidth, 0, SidebarWidth, height);
             DrawTopBar(target, world, 0, 0, width - SidebarWidth, TopBarHeight, statusLine, actionText);
+
+            if (world.Me != null) DrawRunOrb(target, world, width - SidebarWidth);
+        }
+
+        /// <summary>
+        /// Draws the run / walk orb under the minimap: energy percentage, colour by state, and
+        /// a label that says which mode a click will switch to.
+        /// </summary>
+        private void DrawRunOrb(Framebuffer target, ClientWorld world, int viewWidth)
+        {
+            LoginRect bounds = RunOrbBounds(viewWidth);
+            int cx = bounds.X + bounds.Width / 2;
+            int cy = bounds.Y + RunOrbSize / 2;
+
+            bool running = world.RunEnabled;
+            int energy = world.RunEnergy;
+
+            int edge = running ? AccentColour : PanelEdge;
+            int fill = energy <= 0
+                ? Framebuffer.Rgb(120, 52, 48)
+                : !running
+                    ? Framebuffer.Rgb(70, 82, 100)
+                    : energy < 2500 ? Framebuffer.Rgb(214, 142, 58) : Framebuffer.Rgb(92, 178, 86);
+
+            target.FillCircle(cx, cy, RunOrbSize / 2 + 1, edge);
+            target.FillCircle(cx, cy, RunOrbSize / 2 - 1, Framebuffer.Rgb(16, 20, 26));
+            target.FillCircle(cx, cy, RunOrbSize / 2 - 4, fill);
+
+            // Glass highlight, so the orb reads as a button rather than a flat dot.
+            target.FillCircle(cx - 4, cy - 6, 3, Framebuffer.Argb(70, 255, 255, 255));
+
+            int percent = (energy + 50) / 100;
+            if (percent < 0) percent = 0;
+            if (percent > 100) percent = 100;
+
+            _text.DrawCentred(target, percent + "%", bounds.X, bounds.Y + 12, bounds.Width,
+                unchecked((int)0xFFFFFFFF), FontRenderer.Size.Small);
+
+            _text.DrawCentred(target, running ? "Run" : "Walk", bounds.X, bounds.Y + 39, bounds.Width,
+                running ? AccentColour : MutedColour, FontRenderer.Size.Small);
         }
 
         private void DrawTopBar(Framebuffer target, ClientWorld world, int x, int y, int width, int height, string status,
@@ -95,9 +155,15 @@ namespace DartScape.Client.Rendering
             {
                 _text.Draw(target, actionText, x + 8, y + 3, ActionColour, FontRenderer.Size.Small);
             }
-            else
+            else if (!string.IsNullOrEmpty(status))
             {
                 _text.Draw(target, "DartScape", x + 8, y + 3, AccentColour, FontRenderer.Size.Bold);
+            }
+            else
+            {
+                // Idle hint strip: compact enough to leave the coordinates on the right room.
+                _text.Draw(target, "WASD/click walk  Q/E turn  R run  Enter chat  Esc menu",
+                    x + 8, y + 3, MutedColour, FontRenderer.Size.Small);
             }
 
             if (world.Me != null)
@@ -197,14 +263,15 @@ namespace DartScape.Client.Rendering
 
             string[] help =
             {
-                "WASD / Arrows - walk",
-                "Q / E - rotate camera",
-                "Wheel - zoom",
-                "Middle-drag - rotate",
-                "Right-click - options menu",
-                "R - toggle run",
-                "Enter - chat",
-                "Esc - game menu"
+                "WASD/Arrows - walk",
+                "Click tile - walk there",
+                "Hold LMB - follow cursor",
+                "Q/E or mid-drag - turn",
+                "Wheel or +/- - zoom",
+                "Shift / R - run",
+                "Right-click - actions",
+                "Enter chat  Esc menu",
+                "F1-F6 - switch tabs"
             };
 
             int lineY = y + 20;
@@ -281,14 +348,45 @@ namespace DartScape.Client.Rendering
 
             const int headerHeight = 18;
             const int rowHeight = 16;
+            const int gap = 4;
             int height = headerHeight + count * rowHeight + 4;
 
-            int x = anchorX;
-            int y = anchorY;
-            if (x + width > canvasWidth - 4) x = canvasWidth - width - 4;
-            if (y + height > canvasHeight - 4) y = canvasHeight - height - 4;
-            if (x < 4) x = 4;
-            if (y < 4) y = 4;
+            // Try the four sides of the cursor, clamping each candidate into the canvas. The
+            // first one that does not cover the cursor wins, so the row the pointer is on is
+            // never hidden behind the menu that just opened; at an edge the menu flips to the
+            // other side instead of sliding under the hand.
+            int maxX = Math.Max(4, canvasWidth - width - 4);
+            int maxY = Math.Max(4, canvasHeight - height - 4);
+
+            int[] candidateX = { anchorX + gap, anchorX - width - gap, anchorX + gap, anchorX - width - gap };
+            int[] candidateY = { anchorY + gap, anchorY + gap, anchorY - height - gap, anchorY - height - gap };
+
+            int x = Math.Min(Math.Max(candidateX[0], 4), maxX);
+            int y = Math.Min(Math.Max(candidateY[0], 4), maxY);
+
+            for (int i = 0; i < 4; i++)
+            {
+                int cx = Math.Min(Math.Max(candidateX[i], 4), maxX);
+                int cy = Math.Min(Math.Max(candidateY[i], 4), maxY);
+
+                bool coversCursor = anchorX >= cx && anchorX < cx + width
+                    && anchorY >= cy && anchorY < cy + height;
+
+                if (!coversCursor)
+                {
+                    x = cx;
+                    y = cy;
+                    break;
+                }
+
+                // Remember the least cramped clamp in case every candidate covers the cursor
+                // (only possible on a canvas barely larger than the menu itself).
+                if (i == 3)
+                {
+                    x = cx;
+                    y = cy;
+                }
+            }
 
             return new ContextMenuGeometry
             {
@@ -633,7 +731,9 @@ namespace DartScape.Client.Rendering
         {
             int x = sidebarX + 10;
             int width = Hud.SidebarWidth - 20;
-            int y = 158;
+
+            // Sits below the nine-line control reference above it (which ends around y=160).
+            int y = 174;
 
             return new OptionsLayout
             {

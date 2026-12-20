@@ -427,10 +427,11 @@ Players use 128, 153, 14, 39 for the same four positions.
 
 The context menu itself is implemented (`src/DartScape.Client/Interaction.cs`):
 entries are stored top to bottom, index zero is the default left-click action and
-the list ends with "Walk here" and "Cancel", which is the original's ordering
-(`build3dScreenMenu` plus `drawMenu`'s reversed rows). NPC options come from the
-cache's action array in index order; another player offers Attack; a ground item
-offers Pick up; bare ground offers Walk here.
+the list ends with "Walk here", "Examine" and "Cancel", which is the original's
+ordering (`build3dScreenMenu` plus `drawMenu`'s reversed rows). NPC options come
+from the cache's action array in index order; another player offers Attack; a
+ground item offers Pick up; bare ground offers Walk here. Examine is answered
+client-side from the cache definitions, with no round trip.
 
 Still missing as a general system is overlap priority: the topmost drawn sprite
 wins (hit rectangles are checked in reverse draw order), while the original also
@@ -442,12 +443,14 @@ matters when three things are stacked on one tile.
 ## 7. Run
 
 `RunEnabled` is read from the walk packet's trailing byte and the server applies two
-tiles per tick while energy lasts, draining 100 per step. The client can now toggle
-it with **R** or the Options tab, and the next walk packet carries the new flag.
-What is still missing is the original's guard: it only takes the second step when
-the remaining path is long enough, and the client's own prediction does not run at
-two tiles per tick yet - so running currently makes the client one step behind per
-tick rather than visibly faster.
+tiles per tick while energy lasts, draining 100 per step and regenerating 100 every
+six ticks. The client now predicts the same thing: while running is requested and
+there is energy, steps take 300 ms per tile instead of 600 ms, energy drains and
+regenerates with the server's numbers, and **R**, **Shift** or the run orb toggle
+or hold the flag. When the bar empties the client falls back to walking on its own,
+matching the server, which keeps `RunEnabled` set and takes one step per tick.
+Still missing is the original's guard of only taking the second step when the
+remaining path is long enough.
 
 ---
 
@@ -498,27 +501,51 @@ the parts that still mean something and replaces the rest:
   smoothly interpolated terrain height instead of sampling a tile corner. On a
   slope the old corner sample could land a tile away, which put a ground item's
   click on the neighbouring tile.
-* **Input follows the original.** Hovering shows the default action in the top
-  bar. Left click runs it; right click opens the full menu with Cancel at the
-  bottom and the default action at the top. Inventory items get their first
-  action and Drop. Clicking the minimap walks there through the same rotation as
-  the minimap tiles, and the compass letter uses the same `Rotate` as the entity
-  dots (the old compass turn had the opposite sign to the dots after rotation).
-* **Keyboard walking.** WASD and the arrow keys queue a one-tile step relative to
-  the screen. Each of the eight world steps is projected through the current
-  camera angle and the one closest to the requested screen direction wins; the
-  next step is requested once the current step is past halfway, so holding a key
-  walks continuously without sending a walk packet per frame. Releasing the key
-  lets the step already in flight finish.
-* **Camera controls.** Q/E and middle-button drag turn the camera continuously;
-  the wheel and the Options tab zoom. The camera itself stays locked to the
-  smoothed player position - the old offset pan was removed because it fought the
-  follow and made clicks land where the world no longer was.
-* **Pause menu and Options.** Esc opens a game menu (Resume, Options, Log out,
-  Exit to desktop). The Options tab lists the controls and toggles run, zoom
-  steps, Face north and the FPS readout. Layout structs (`PauseLayout`,
-  `OptionsLayout`, `ContextMenuGeometry`) are shared by the renderer and hit
-  tests, the same rule `LoginLayout` already followed.
+The second pass moved the behaviour out of the window into pure controllers
+(`src/DartScape.Client/Controls/`), leaving `GameWindow` as a thin event shell:
+
+* **CameraController** owns angle, zoom, follow and look-ahead. Q/E and
+  middle-drag turn it continuously; on release it eases to the nearest 45° detent
+  and stays there, so the view is always a deliberate orientation instead of
+  stopping at a random angle. Zoom eases between 70% and 160%, the camera glides
+  after the player with a capped look-ahead in the movement direction, and
+  `FaceNorth` (Options or clicking the compass) turns along the shortest arc.
+* **MovementController** turns held keys, Shift and a held left button into walk
+  requests. WASD and the arrow keys are mapped to the best of the eight world
+  steps for the current camera angle; if that tile is blocked (a wall, or the
+  corner rule refusing a diagonal while both sides are open) the next-best
+  direction within a 63° cone is tried, so a held key slides along a wall instead
+  of doing nothing - at the spawn point this was literally the case for D.
+  Holding the left button steers toward the cursor and trims the path on release
+  so the character stops on the next tile rather than walking out a stale path.
+  Running uses 300 ms steps, drains 100 energy per step and regenerates 100 every
+  six ticks, mirroring `World.TickMovement` / `TickRegeneration`.
+* **PlayerAnimator** drives the walk/run cycle (opposed arms and legs, body bob,
+  faster and wider while running), an idle breath, and facing with a dead band
+  for near-vertical steps. `WorldRenderer` draws the pose and the character turns
+  to face an interaction target.
+* **InteractionController** owns hover, cursor shape, the context menu, click
+  markers and the overlay. Hovering outlines the tile (red when unreachable) and
+  highlights the entity; the cursor becomes a hand for talk/use/pickup and a cross
+  for attack; a click leaves a pulsing marker and dots along the route, and an
+  unreachable click leaves a red cross. Examine entries are added to world and
+  inventory menus. The minimap compass uses the same `Rotate` as the map cells
+  and is clickable to face north.
+* **Smooth corrections.** Server position corrections of a tile or two glide over
+  a short interval instead of snapping; real teleports still snap.
+* **Pause menu and Options.** Esc opens a game menu (Resume, Options, Log out, Exit
+  to desktop). The Options tab lists the controls and toggles run, zoom steps,
+  Face north and the FPS readout. Layout structs (`PauseLayout`, `OptionsLayout`,
+  `ContextMenuGeometry`) are shared by the renderer and hit tests, the same rule
+  `LoginLayout` already followed.
+* **Wall geometry.** Straight-wall rotations 1 and 3 used to be drawn on the
+  opposite tile edge from the one `CollisionMap.MarkWall` blocks (the renderer
+  treated +y as south), which made the character look as if it walked through
+  drawn walls and into invisible ones. `WallGeometry` now holds the single
+  rotation-to-edge table, `DrawWall` renders every wall piece on a tile, twosided
+  walls draw both edges and diagonal walls draw the diagonal through the corner
+  whose diagonal step is blocked. A cache-backed test compares the drawn edge
+  with the collision map around Lumbridge for every solid wall.
 
 ---
 
@@ -544,10 +571,13 @@ Kept here because the same mistakes are easy to repeat.
 | Clicking an NPC on a slope walked past him | Click was unprojected to a tile; a sprite stands up from its tile |
 | NPCs standing in the river | Spawn picked random offsets without checking the terrain |
 | Grey slabs in the water | Walls were drawn without asking whether their tile is water |
+| Character appeared to walk through walls | Straight-wall rotations 1 and 3 were drawn on the opposite tile edge from the collision map; `WallGeometry` now drives both the renderer and a cache-backed test |
+| Holding D at spawn did nothing | The screen-right step is a world diagonal that the corner rule blocks; blocked keyboard steps now slide along the nearest open direction |
+| Rotated view showed cracks of sky | The two triangles of a tile truncated their shared diagonal in opposite directions; `ScanEdge` now normalises endpoint order |
 
 ## Test suite
 
-At the time of this pass the suite reports **213 passed, 0 failed** with
-`--cache assets\cache317` (205 tests run standalone, 8 cache integration tests;
-the 5 live-server tests run only with `--live`, giving 218 passed against a
-running server).
+At the time of this pass the suite reports **343 passed, 0 failed** with
+`--cache assets\cache317 --live 127.0.0.1:43594` (326 tests run standalone, 12
+cache integration tests and 5 live-server tests; without `--live` the last five
+are skipped and the suite reports 338 passed).

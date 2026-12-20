@@ -14,7 +14,10 @@ namespace DartScape.Client
         PlayerAction,
         Pickup,
         InventoryAction,
-        DropInventory
+        DropInventory,
+
+        /// <summary>Client-side only: prints a description to chat, no server round trip.</summary>
+        Examine
     }
 
     /// <summary>
@@ -42,6 +45,9 @@ namespace DartScape.Client
         public int X;
         public int Y;
 
+        /// <summary>Text printed to chat by an <see cref="MenuKind.Examine"/> entry.</summary>
+        public string ExamineText = "";
+
         public static MenuEntry Cancel()
         {
             return new MenuEntry { Text = "Cancel", Kind = MenuKind.Cancel };
@@ -50,6 +56,18 @@ namespace DartScape.Client
         public static MenuEntry Walk(int x, int y)
         {
             return new MenuEntry { Text = "Walk here", Kind = MenuKind.Walk, X = x, Y = y };
+        }
+
+        public static MenuEntry Examine(string target, string description, int x = 0, int y = 0)
+        {
+            return new MenuEntry
+            {
+                Text = "Examine " + target,
+                Kind = MenuKind.Examine,
+                ExamineText = description,
+                X = x,
+                Y = y
+            };
         }
     }
 
@@ -109,14 +127,41 @@ namespace DartScape.Client
         public static bool TryScreenStep(double cameraAngle, int screenDx, int screenDy,
             out int worldDx, out int worldDy)
         {
+            return TryScreenStep(cameraAngle, screenDx, screenDy, 0, out worldDx, out worldDy);
+        }
+
+        /// <summary>Minimum alignment with the intended screen direction for a slide fallback.</summary>
+        /// <remarks>
+        /// The isometric squash puts the orthogonal neighbours of a straight screen direction
+        /// at 63.4 degrees, so their cosine is 0.447; a cone of 0.35 admits them as slides while
+        /// still rejecting perpendicular and backwards steps.
+        /// </remarks>
+        public const double SlideMinDot = 0.35;
+
+        /// <summary>
+        /// Converts screen-space intent to the rank-th best world step that points roughly the
+        /// same way on screen.
+        /// </summary>
+        /// <remarks>
+        /// Rank zero is the direct match. Higher ranks are the nearest alternatives inside the
+        /// slide cone, ordered by how closely they match the requested screen direction. The
+        /// movement controller uses them to slide along an obstacle (or around a blocked
+        /// diagonal corner) instead of stopping dead when the best tile is blocked. Allocating
+        /// the small scratch array is fine: this runs once per attempted step, not per frame.
+        /// </remarks>
+        public static bool TryScreenStep(double cameraAngle, int screenDx, int screenDy, int rank,
+            out int worldDx, out int worldDy)
+        {
             worldDx = 0;
             worldDy = 0;
 
             if (screenDx == 0 && screenDy == 0) return false;
+            if (rank < 0) rank = 0;
+            if (rank >= Directions8.Length) return false;
 
             double targetLength = Math.Sqrt(screenDx * (double)screenDx + screenDy * (double)screenDy);
-            double bestDot = double.NegativeInfinity;
 
+            double[] dots = new double[Directions8.Length];
             for (int i = 0; i < Directions8.Length; i++)
             {
                 int dx = Directions8[i][0];
@@ -131,18 +176,38 @@ namespace DartScape.Client
                 double sy = (vx + vy) * IsoProjection.HalfHeight;
 
                 double length = Math.Sqrt(sx * sx + sy * sy);
-                if (length < 1e-9) continue;
+                dots[i] = length < 1e-9
+                    ? double.NegativeInfinity
+                    : (sx * screenDx + sy * screenDy) / (length * targetLength);
+            }
 
-                double dot = (sx * screenDx + sy * screenDy) / (length * targetLength);
-                if (dot > bestDot)
+            for (int pick = 0; pick <= rank; pick++)
+            {
+                int best = -1;
+                double bestDot = SlideMinDot - 1e-9;
+
+                for (int i = 0; i < dots.Length; i++)
                 {
-                    bestDot = dot;
-                    worldDx = dx;
-                    worldDy = dy;
+                    if (dots[i] > bestDot)
+                    {
+                        bestDot = dots[i];
+                        best = i;
+                    }
+                }
+
+                if (best < 0) return false;
+
+                dots[best] = double.NegativeInfinity;
+
+                if (pick == rank)
+                {
+                    worldDx = Directions8[best][0];
+                    worldDy = Directions8[best][1];
+                    return true;
                 }
             }
 
-            return worldDx != 0 || worldDy != 0;
+            return false;
         }
 
         /// <summary>Display name of an item id, falling back to a readable placeholder.</summary>
@@ -155,6 +220,51 @@ namespace DartScape.Client
             }
 
             return "item " + itemId;
+        }
+
+        /// <summary>
+        /// The sentence Examine prints for an item, from the cache when it has one.
+        /// </summary>
+        public static string ItemDescription(int itemId)
+        {
+            ItemDefinition definition = DefinitionLoader.Item(itemId);
+            if (definition != null && IsUsable(definition.Description))
+            {
+                return definition.Description;
+            }
+
+            return "It's " + ItemName(itemId) + ".";
+        }
+
+        /// <summary>
+        /// The sentence Examine prints for an NPC, from the cache when it has one.
+        /// </summary>
+        public static string NpcDescription(ClientNpc npc)
+        {
+            if (npc == null) return "It's a creature.";
+
+            NpcDefinition definition = DefinitionLoader.Npc(npc.DefinitionId);
+            if (definition != null && IsUsable(definition.Description))
+            {
+                return definition.Description;
+            }
+
+            string name = string.IsNullOrEmpty(npc.Name) ? "creature" : npc.Name;
+
+            return "It's a " + name + ".";
+        }
+
+        /// <summary>The sentence Examine prints for another player.</summary>
+        public static string PlayerDescription(ClientPlayer player)
+        {
+            string name = player == null || string.IsNullOrEmpty(player.Name) ? "someone" : player.Name;
+
+            return "It's " + name + ".";
+        }
+
+        private static bool IsUsable(string text)
+        {
+            return !string.IsNullOrEmpty(text) && text != "null";
         }
 
         /// <summary>
@@ -213,6 +323,7 @@ namespace DartScape.Client
                     });
                 }
 
+                entries.Add(MenuEntry.Examine(name, NpcDescription(npc), npc.X, npc.Y));
                 entries.Add(MenuEntry.Walk(tileX, tileY));
                 entries.Add(MenuEntry.Cancel());
                 return entries;
@@ -234,6 +345,7 @@ namespace DartScape.Client
                     Y = player.Y
                 });
 
+                entries.Add(MenuEntry.Examine(label, PlayerDescription(player), player.X, player.Y));
                 entries.Add(MenuEntry.Walk(tileX, tileY));
                 entries.Add(MenuEntry.Cancel());
                 return entries;
@@ -242,15 +354,18 @@ namespace DartScape.Client
             ClientGroundItem ground = world.GroundItemAt(tileX, tileY, world.MyPlane);
             if (ground != null)
             {
+                string groundName = ItemName(ground.ItemId);
+
                 entries.Add(new MenuEntry
                 {
-                    Text = "Pick up " + ItemName(ground.ItemId),
+                    Text = "Pick up " + groundName,
                     Kind = MenuKind.Pickup,
                     ItemId = ground.ItemId,
                     X = tileX,
                     Y = tileY
                 });
 
+                entries.Add(MenuEntry.Examine(groundName, ItemDescription(ground.ItemId), tileX, tileY));
                 entries.Add(MenuEntry.Walk(tileX, tileY));
                 entries.Add(MenuEntry.Cancel());
                 return entries;
@@ -305,6 +420,8 @@ namespace DartScape.Client
                 ItemId = item.Id,
                 Slot = slot
             });
+
+            entries.Add(MenuEntry.Examine(name, ItemDescription(item.Id)));
 
             entries.Add(MenuEntry.Cancel());
             return entries;

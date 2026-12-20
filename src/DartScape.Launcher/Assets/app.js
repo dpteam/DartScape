@@ -18,17 +18,43 @@
    The payload has to be stashed in a global because the URL cannot carry
    arbitrary text safely, and the host cannot call a JS function that returns a
    value before the navigation is cancelled.
+
+   Launch events
+   -------------
+   The Play button has three states: Play (idle), Launching... (a click is waiting
+   for the host) and Playing (a client process is alive). Only the host knows when
+   a launch ends, so the page never guesses:
+
+       status    informational text; deliberately does NOT touch the button, because
+                 the host sends one in the middle of a launch ("Using the local
+                 server at ...") and clearing busy there would allow a second click
+                 to start a second client
+       launched  a client process is running -> busy clears, button says Playing
+       exited    the client process ended   -> busy clears, button says Play
+       error     the launch failed          -> busy clears, button says Play
+
+   Leaving busy set on any terminal event is the bug this contract exists to
+   prevent: the button stays on "Launching..." for the rest of the session and
+   Play never works again.
    --------------------------------------------------------------------------- */
 
 var Launcher = (function () {
 
   var BRIDGE = 'dartscape://';
 
+  // 30 s: the host's reachability probe can spend two seconds on the configured
+  // address and two more on loopback, and a slow DNS lookup adds several seconds on
+  // top. The watchdog is for a lost answer, not for a slow one.
+  var WATCHDOG_MS = 30000;
+
   var state = {
     theme: 'light',
     worlds: [],
-    busy: false
+    busy: false,
+    running: false
   };
+
+  var watchdog = null;
 
   /* ---------------------------------------------------------------- bridge */
 
@@ -73,19 +99,42 @@ var Launcher = (function () {
     }
 
     if (name === 'status') {
+      // Text only. The host sends one of these in the middle of a launch, so touching
+      // the button here would clear busy while the client is still being started.
       setStatus(payload, false);
       return;
     }
 
     if (name === 'error') {
-      setStatus(payload, true);
+      // Every failed launch ends here, so busy has to be released: the user must be
+      // able to press Play again once whatever went wrong is fixed.
       setBusy(false);
+      setStatus(payload, true);
       return;
     }
 
     if (name === 'launched') {
-      setStatus(payload || 'Starting DartScape...', false);
-      setBusy(true);
+      // A client is running now, so the request the button was waiting for is over.
+      // The button stays clickable and says Playing: a click during a game has to
+      // reach the host and be answered with "already running", not be swallowed by a
+      // dead button.
+      setBusy(false);
+      setRunning(true);
+      setStatus(payload || 'DartScape is running.', false);
+      return;
+    }
+
+    if (name === 'exited') {
+      // The client ended: back to a plain, working Play button. This event used to be
+      // missing - the host only sent 'status', which never clears busy, so the button
+      // stayed on "Launching..." after the game closed.
+      var exit = parseJson(payload);
+      var code = (exit && typeof exit.code === 'number') ? exit.code : 0;
+      var text = (exit && exit.text) ? exit.text : 'DartScape closed.';
+
+      setRunning(false);
+      setBusy(false);
+      setStatus(text, code !== 0);
       return;
     }
 
@@ -235,11 +284,55 @@ var Launcher = (function () {
   }
 
   function setBusy(busy) {
-    state.busy = busy;
+    state.busy = !!busy;
+
+    // A launch the host never answers would otherwise leave the button dead for the
+    // rest of the session; the watchdog turns that into a retryable error.
+    if (state.busy) armWatchdog(); else clearWatchdog();
+
+    renderPlayButton();
+  }
+
+  function setRunning(running) {
+    state.running = !!running;
+    renderPlayButton();
+  }
+
+  function renderPlayButton() {
     var btn = $('playBtn');
     if (!btn) return;
-    btn.className = busy ? 'play disabled' : 'play';
-    btn.innerHTML = busy ? 'Launching...' : 'Play';
+
+    if (state.busy) {
+      btn.className = 'play disabled';
+      btn.innerHTML = 'Launching...';
+    } else if (state.running) {
+      btn.className = 'play';
+      btn.innerHTML = 'Playing';
+    } else {
+      btn.className = 'play';
+      btn.innerHTML = 'Play';
+    }
+  }
+
+  function armWatchdog() {
+    clearWatchdog();
+
+    watchdog = window.setTimeout(function () {
+      watchdog = null;
+      if (!state.busy) return;
+
+      // Reporting an error rather than silently re-enabling the button: the user has
+      // no other way to learn that the host stopped answering.
+      setBusy(false);
+      setStatus('The launcher did not answer. Press Play to try again.', true);
+    }, WATCHDOG_MS);
+  }
+
+  function clearWatchdog() {
+    if (watchdog === null) return;
+
+    try { window.clearTimeout(watchdog); } catch (e) { }
+    watchdog = null;
   }
 
   function escapeHtml(text) {
@@ -371,6 +464,8 @@ var Launcher = (function () {
   /* ------------------------------------------------------------------ play */
 
   function play() {
+    // One launch at a time. The host refuses a second start as well, but stopping it
+    // here keeps a double click from even asking.
     if (state.busy) return;
 
     try {
@@ -483,6 +578,10 @@ var Launcher = (function () {
     try { stored = localStorage.getItem('dartscape.launcher.theme'); } catch (e) { }
 
     setTheme(stored || 'light');
+
+    // The script owns the button label from here on, so a stale label in the HTML
+    // cannot survive a reload.
+    renderPlayButton();
 
     // Ask the host to fill in the saved settings; it answers with dartscapeReceive.
     send('ready', '');

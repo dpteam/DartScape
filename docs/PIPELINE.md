@@ -43,10 +43,10 @@ code is right and this file is stale.
 |---|---|
 | Renderer | software framebuffer, isometric heightfield with corner heights and walls, one blit per frame, no GPU dependency |
 | Text | GDI+ rendered once per distinct string, cached, LRU eviction |
-| World view | interpolated tiles, humanoid avatars, overhead chat, hit bars; continuous camera rotation and zoom |
-| Minimap | terrain from the same map as the world (procedural fallback when there is no cache), entity dots, compass, click-to-walk |
-| Interface | fixed 765x503, chat box, six sidebar tabs, skills, inventory, equipment, working Options tab, pause/game menu |
-| Input | hover action prompt, left-click default action, right-click context menus, click-to-walk, minimap click, WASD/arrow keyboard walk, Q/E and middle-drag camera rotation, wheel zoom |
+| World view | interpolated tiles, animated humanoids with facing (walk/run/idle), overhead chat, hit bars; continuous camera with 45° detents, look-ahead follow and smooth zoom; walls drawn on the same edges the collision map blocks |
+| Minimap | terrain from the same map as the world (procedural fallback when there is no cache), entity dots, compass, click-to-walk, click compass to face north |
+| Interface | fixed 765x503, chat box, six sidebar tabs, skills, inventory, equipment, working Options tab, pause/game menu, run orb with energy, hover/click markers and path dots |
+| Input | hover action prompt and cursor shapes, left-click default action, hold-LMB steering, right-click context menus with Examine, click-to-walk, minimap click, WASD/arrow keyboard walk with wall sliding, Shift/R run, Q/E and middle-drag camera rotation, wheel zoom |
 | Login | typed credentials, RSA to the server's advertised modulus |
 | Protocol | bit-level player and NPC update decoding |
 
@@ -69,8 +69,8 @@ own port, but is not yet wired into the login path (see `docs/DEPLOYMENT.md`).
 
 ### Quality
 
-286 tests covering protocol, crypto, cache, game model, client controls and
-infrastructure (271 run standalone; 10 need `--cache` and 5 need `--live`).
+343 tests covering protocol, crypto, cache, game model, client controls and
+infrastructure (326 run standalone; 12 need `--cache` and 5 need `--live`).
 `tools/check-xp.ps1` verifies PE subsystem version, runtime declaration, P/Invoke
 allowlist and a heuristic grep for post-4.0 APIs and C# 6+ syntax.
 `tools/check-standalone.ps1` verifies no
