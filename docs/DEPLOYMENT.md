@@ -173,6 +173,8 @@ world never enter the repository. Only `server-config.example.ini` and
 them to `server-config.ini` and `client-config.ini` to see every available key.
 An older single `config.ini` is still read as a fallback (with a warning) when
 the split file is missing, and `build.cmd` migrates it once without deleting it.
+Migrating the client file copies only the legacy `[client]` section, so the
+server's admin token and ports are not duplicated into `client-config.ini`.
 
 The admin token is generated on first start into `bin\server-config.ini` and printed to
 the console. To use the same token as production, copy `server-config.ini` from the

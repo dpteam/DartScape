@@ -208,8 +208,8 @@ Write-Step 'Configuration'
 $legacyConfig = Join-Path $binDir 'config.ini'
 
 foreach ($config in @(
-    @{ Name = 'server-config.ini'; Example = 'server-config.example.ini' },
-    @{ Name = 'client-config.ini'; Example = 'client-config.example.ini' }
+    @{ Name = 'server-config.ini'; Example = 'server-config.example.ini'; Section = $null },
+    @{ Name = 'client-config.ini'; Example = 'client-config.example.ini'; Section = 'client' }
 )) {
     $configPath = Join-Path $binDir $config.Name
     $examplePath = Join-Path $repoRoot $config.Example
@@ -222,7 +222,41 @@ foreach ($config in @(
     elseif (Test-Path $legacyConfig) {
         # One-time migration from the pre-split name. The old file is kept rather
         # than deleted so nothing is lost if the operator still needs it.
-        Copy-Item -Path $legacyConfig -Destination $configPath -Force
+        $migrated = $false
+
+        if ($config.Section) {
+            # A shared legacy config.ini also holds the server's admin token and
+            # ports. Copying it wholesale into the client file would duplicate those
+            # secrets, so keep only the client's own section when there is one.
+            $sectionLines = New-Object System.Collections.Generic.List[string]
+            $inSection = $false
+
+            foreach ($line in (Get-Content -Path $legacyConfig)) {
+                $trim = $line.Trim()
+                if ($trim -match '^\[(.+)\]$') {
+                    $inSection = ($Matches[1].Trim().ToLowerInvariant() -eq $config.Section)
+                    continue
+                }
+                if ($inSection) { $sectionLines.Add($line) }
+            }
+
+            $hasKeys = @($sectionLines | Where-Object { $_ -match '^\s*[^#;\s][^=]*=' }).Count -gt 0
+            if ($hasKeys) {
+                $content = @("[{0}]" -f $config.Section) + $sectionLines
+                Set-Content -Path $configPath -Value $content -Encoding UTF8
+                $migrated = $true
+            }
+        }
+
+        if (-not $migrated) {
+            if ($config.Section -and (Test-Path $examplePath)) {
+                Copy-Item -Path $examplePath -Destination $configPath -Force
+            }
+            else {
+                Copy-Item -Path $legacyConfig -Destination $configPath -Force
+            }
+        }
+
         Write-Ok ("migrated legacy config.ini to {0}" -f $config.Name)
     }
     elseif (Test-Path $examplePath) {
