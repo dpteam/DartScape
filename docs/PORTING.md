@@ -425,8 +425,15 @@ Players use 128, 153, 14, 39 for the same four positions.
 
 ## 6. Menu priority
 
-Still missing as a general system. The current rule is "entity under the cursor beats
-ground item beats walk", which is right for the common case, but the original also
+The context menu itself is implemented (`src/DartScape.Client/Interaction.cs`):
+entries are stored top to bottom, index zero is the default left-click action and
+the list ends with "Walk here" and "Cancel", which is the original's ordering
+(`build3dScreenMenu` plus `drawMenu`'s reversed rows). NPC options come from the
+cache's action array in index order; another player offers Attack; a ground item
+offers Pick up; bare ground offers Walk here.
+
+Still missing as a general system is overlap priority: the topmost drawn sprite
+wins (hit rectangles are checked in reverse draw order), while the original also
 orders overlapping entities by distance from the cursor and by combat level. That
 matters when three things are stacked on one tile.
 
@@ -435,11 +442,12 @@ matters when three things are stacked on one tile.
 ## 7. Run
 
 `RunEnabled` is read from the walk packet's trailing byte and the server applies two
-tiles per tick while energy lasts, draining 100 per step. What is still missing is
-the original's guard: it only takes the second step when the remaining path is long
-enough, and the client's own prediction does not run at two tiles per tick yet — so
-running currently makes the client one step behind per tick rather than visibly
-faster.
+tiles per tick while energy lasts, draining 100 per step. The client can now toggle
+it with **R** or the Options tab, and the next walk packet carries the new flag.
+What is still missing is the original's guard: it only takes the second step when
+the remaining path is long enough, and the client's own prediction does not run at
+two tiles per tick yet - so running currently makes the client one step behind per
+tick rather than visibly faster.
 
 ---
 
@@ -469,6 +477,50 @@ longer falls back to `WalkDirect` when `Find` returns nothing; it clears the
 destination and stands still, which removes the through-wall straight-line
 fallback and the two-tile oscillation with `ContinueWalk`.
 
+
+## 9. Camera, controls and interaction
+
+The original's 3D camera has pitch and yaw. This renderer is an orthographic
+isometric heightfield without a pitch axis, so the ported interaction model keeps
+the parts that still mean something and replaces the rest:
+
+* **Continuous camera angle.** `IsoProjection` takes an angle in radians plus a
+  zoom factor. World coordinates are rotated before the 2:1 isometric squash; the
+  matrix stays linear, so the inverse for clicks and minimap mapping is still
+  closed-form at every angle and zoom. At a non-axis-aligned angle the view-space
+  tile grid no longer matches world tiles, so `WorldRenderer.Draw` projects a
+  square of world tiles around the camera, culls against the viewport and sorts
+  them back-to-front by view depth. `Framebuffer.ScanEdge` normalises its endpoint
+  order so the two triangles sharing a tile diagonal produce the same boundary
+  pixel; without that, rotated tiles showed one-pixel cracks of sky along every
+  diagonal.
+* **Click unprojection.** `ScreenToTile` iterates the unprojection against the
+  smoothly interpolated terrain height instead of sampling a tile corner. On a
+  slope the old corner sample could land a tile away, which put a ground item's
+  click on the neighbouring tile.
+* **Input follows the original.** Hovering shows the default action in the top
+  bar. Left click runs it; right click opens the full menu with Cancel at the
+  bottom and the default action at the top. Inventory items get their first
+  action and Drop. Clicking the minimap walks there through the same rotation as
+  the minimap tiles, and the compass letter uses the same `Rotate` as the entity
+  dots (the old compass turn had the opposite sign to the dots after rotation).
+* **Keyboard walking.** WASD and the arrow keys queue a one-tile step relative to
+  the screen. Each of the eight world steps is projected through the current
+  camera angle and the one closest to the requested screen direction wins; the
+  next step is requested once the current step is past halfway, so holding a key
+  walks continuously without sending a walk packet per frame. Releasing the key
+  lets the step already in flight finish.
+* **Camera controls.** Q/E and middle-button drag turn the camera continuously;
+  the wheel and the Options tab zoom. The camera itself stays locked to the
+  smoothed player position - the old offset pan was removed because it fought the
+  follow and made clicks land where the world no longer was.
+* **Pause menu and Options.** Esc opens a game menu (Resume, Options, Log out,
+  Exit to desktop). The Options tab lists the controls and toggles run, zoom
+  steps, Face north and the FPS readout. Layout structs (`PauseLayout`,
+  `OptionsLayout`, `ContextMenuGeometry`) are shared by the renderer and hit
+  tests, the same rule `LoginLayout` already followed.
+
+---
 
 ## What was wrong before this port
 

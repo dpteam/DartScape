@@ -53,7 +53,7 @@ DartScape.Server.exe
 ```
 
 The first start:
-1. writes `config.ini` with defaults,
+1. writes `server-config.ini` with defaults,
 2. generates `keys\server.key` (the RSA key used by the login handshake),
 3. generates an admin token and **prints it to the console only** — it is never
    written to the log file,
@@ -61,7 +61,7 @@ The first start:
 5. starts four listeners.
 
 Copy the admin token somewhere safe. If it is lost, delete the `token` line from
-`config.ini` and restart; a new one is generated.
+`server-config.ini` and restart; a new one is generated.
 
 ## Windows Firewall
 
@@ -69,7 +69,7 @@ Copy the admin token somewhere safe. If it is lost, delete the `token` line from
 tools\firewall.cmd
 ```
 
-The script reads the ports from `config.ini` (so the rules cannot drift from the
+The script reads the ports from `server-config.ini` (so the rules cannot drift from the
 configuration), elevates itself, deletes and recreates its own rules so it is
 idempotent, then reports which ports are actually listening and which local
 addresses NPM should point at.
@@ -157,27 +157,31 @@ bin\
   DartScape.Server.exe      and the assemblies it needs
   public\  admin\           web assets
   cache\                    the 317 cache
-  config.ini                written once, never overwritten
+  server-config.ini         written once, never overwritten
+  client-config.ini         written once, never overwritten
   data\  logs\  keys\       runtime state
 ```
 
 That folder is the development world. Start it with `run.cmd`, play in it, keep
 the characters between builds: a rebuild replaces binaries and web assets but
-leaves `config.ini`, `data\`, `keys\` and `logs\` alone. `build.cmd -Clean` wipes
-the build output and keeps those four as well.
+leaves `server-config.ini`, `client-config.ini`, `data\`, `keys\` and `logs\` alone.
+`build.cmd -Clean` wipes the build output and keeps those as well.
 
 The whole `bin\` tree is gitignored, so binaries, the cache copy and the live
-world never enter the repository. Only `config.example.ini` is committed, as the
-documented template — copy it to `config.ini` to see every available key.
+world never enter the repository. Only `server-config.example.ini` and
+`client-config.example.ini` are committed, as the documented templates — copy
+them to `server-config.ini` and `client-config.ini` to see every available key.
+An older single `config.ini` is still read as a fallback (with a warning) when
+the split file is missing, and `build.cmd` migrates it once without deleting it.
 
-The admin token is generated on first start into `bin\config.ini` and printed to
-the console. To use the same token as production, copy `config.ini` from the
+The admin token is generated on first start into `bin\server-config.ini` and printed to
+the console. To use the same token as production, copy `server-config.ini` from the
 deployed server; to reset it, delete the `token` line and restart.
 
 ## Updating
 
 1. Stop the server (Ctrl+C in its console, or `exit`).
-2. Replace the binaries; leave `config.ini`, `keys` and `data` alone.
+2. Replace the binaries; leave `server-config.ini`, `keys` and `data` alone.
 3. Start it again.
 
 The supervisor restarts the world automatically if a component faults, and the

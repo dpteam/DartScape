@@ -74,7 +74,7 @@ handles Cyrillic natively with any font that has the glyphs — Tahoma and Segoe
 both do. So Russian in the client is a matter of:
 
 1. A string table per language, keyed by an enum rather than by English text.
-2. A `language` setting in `config.ini` and the launcher.
+2. A `language` setting in `server-config.ini` / `client-config.ini` and the launcher.
 3. Layout tolerance: Russian is roughly 15–25% wider than English for the same
    meaning, so every label that is currently sized to fit English needs to be
    measured rather than hard-coded.
@@ -136,12 +136,12 @@ without a find-and-replace across 543 occurrences.
 
 `DPT_Social` does this correctly and is worth copying almost directly:
 
-* A `[branding]` section in `config.example.ini`, empty by default.
+* A `[branding]` section in `server-config.example.ini`, empty by default.
 * `Core/Branding.cs` reads it and renders `/brand.css` at request time — the
   accent trio per theme (`accent`, `accentHi`, `accentLo`) plus optional surface
   overrides (`lightBg`, `darkBg`, `darkPanel`, …).
 * The repository ships a **neutral palette**; the deployment's own palette lives
-  in `bin\config.ini`, which is gitignored. So the source stays unbranded and the
+  in `bin\server-config.ini`, which is gitignored. So the source stays unbranded and the
   live instance is branded, from the same code.
 * Nothing in `public/` is edited to rebrand.
 
@@ -156,7 +156,7 @@ missing is everything that is not a colour.
 | Logo mark | gold "D" drawn in three renderers | `[branding] mark` (1–2 chars) |
 | Window titles | `"DartScape"` in client and launcher | same setting |
 | Log file prefix | `server_`, `client_` | `<slug>_server_` etc. |
-| Config file name | `config.ini` | keep (it is a convention, not branding) |
+| Config file names | `server-config.ini`, `client-config.ini` | keep (a convention, not branding) |
 | Data folders | `data/`, `keys/` | keep |
 | Default server host | `rune.dartpower.xyz` | `[branding] host` |
 | Web page title and footer | `DartScape — World Status` | same setting |
@@ -167,7 +167,7 @@ missing is everything that is not a colour.
 ### The mechanism
 
 One `Branding` class in `DartScape.Core` (not in `Web`, so the client and
-launcher can use it), loaded from the same `config.ini`, exposing:
+launcher can use it), loaded from `server-config.ini` / `client-config.ini`, exposing:
 
 ```
 Branding.Name        display name
@@ -280,12 +280,12 @@ A single enum, surfaced everywhere:
 | `Whitelist` | whitelist only | "Private test" | Play disabled |
 | `Offline` | nobody | "Offline" | Play disabled |
 
-The state belongs in `config.ini` (`[server] state`) so it survives a restart,
+The state belongs in `server-config.ini` (`[server] state`) so it survives a restart,
 and is changed from the admin panel, not by editing the file.
 
 ### The whitelist
 
-`data/whitelist.txt`, one name key per line, or a section in `config.ini`. Checked
+`data/whitelist.txt`, one name key per line, or a section in `server-config.ini`. Checked
 in `LoginService` after the password check and before `World.AddPlayer`, so a
 whitelisted player still needs a correct password.
 

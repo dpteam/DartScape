@@ -676,31 +676,17 @@ namespace DartScape.Core.Protocol
             return (name ?? string.Empty).Trim().ToLowerInvariant();
         }
 
-        /// <summary>Renders a name for display: first letter of each word capitalised.</summary>
+        /// <summary>
+        /// Renders a name for display: trimmed, with the case the player typed preserved.
+        /// </summary>
+        /// <remarks>
+        /// Names are compared and stored on disk lowercased (see <see cref="NormaliseName"/>),
+        /// but the visible name is not title-cased: players deliberately write names like
+        /// "DartPower", and forcing the first letter uppercase made them read "Dartpower".
+        /// </remarks>
         public static string DisplayName(string name)
         {
-            if (string.IsNullOrEmpty(name)) return string.Empty;
-
-            var sb = new StringBuilder(name.Length);
-            bool capitalise = true;
-            foreach (char c in name.Trim())
-            {
-                if (c == ' ')
-                {
-                    sb.Append(c);
-                    capitalise = true;
-                }
-                else if (capitalise)
-                {
-                    sb.Append(char.ToUpperInvariant(c));
-                    capitalise = false;
-                }
-                else
-                {
-                    sb.Append(char.ToLowerInvariant(c));
-                }
-            }
-            return sb.ToString();
+            return (name ?? string.Empty).Trim();
         }
     }
 

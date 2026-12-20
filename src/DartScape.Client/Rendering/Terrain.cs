@@ -443,9 +443,11 @@ namespace DartScape.Client.Rendering
     /// world read as the familiar isometric plane rather than a perspective corridor.
     /// </para>
     /// <para>
-    /// The camera rotates in quarter turns. Rotation is applied before projection, which
-    /// keeps the projection itself trivial and makes the inverse (needed for click-to-walk) a
-    /// two-line calculation.
+    /// Rotation is a continuous angle, not a quarter-turn enum. A linear projection stays
+    /// valid for any angle: rotating world coordinates before the isometric squash is exactly
+    /// what turning the camera around the player means, and the inverse used for clicking is
+    /// still a closed-form calculation. Zoom is a uniform scale on the same matrix, so
+    /// projection, inverse projection and hit-testing cannot drift apart at non-default zoom.
     /// </para>
     /// </remarks>
     public struct IsoProjection
@@ -470,67 +472,136 @@ namespace DartScape.Client.Rendering
         public int OriginX;
         public int OriginY;
 
-        /// <summary>Camera position, already rotated into view space.</summary>
+        /// <summary>Camera tile, already rotated into view space.</summary>
         public double CameraX;
         public double CameraY;
 
-        /// <summary>Quarter turns, 0..3.</summary>
-        public int Rotation;
+        /// <summary>Camera angle in radians. Zero is the axis-aligned original view.</summary>
+        public double Angle;
 
-        /// <summary>Rotates a world coordinate into view space.</summary>
-        public static void Rotate(double x, double y, int rotation, out double vx, out double vy)
+        /// <summary>Zoom factor, 1 = 100%.</summary>
+        public double Scale;
+
+        // Cached trig and scaled axes. Recomputing Math.Cos on every projected corner is
+        // measurable at a few thousand corners per frame, so Create fills these once and
+        // every instance method reads them. EnsurePrepared covers a struct built by hand in a
+        // test or a tool.
+        private double _cos;
+        private double _sin;
+        private double _halfWidth;
+        private double _halfHeight;
+        private double _heightStep;
+        private bool _prepared;
+
+        /// <summary>
+        /// Builds the projection for a viewport and camera.
+        /// </summary>
+        /// <remarks>
+        /// The integer part of the camera position moves the origin tile, while the fractional
+        /// part becomes a pixel offset on the origin. Keeping the fraction in that offset is
+        /// what makes the world glide between tiles instead of stepping once per tick.
+        /// </remarks>
+        public static IsoProjection Create(int viewX, int viewY, int viewWidth, int viewHeight,
+            double cameraWorldX, double cameraWorldY, double angle, double scale)
         {
-            switch (rotation & 3)
+            if (scale <= 0.05) scale = 1.0;
+
+            var p = new IsoProjection
             {
-                case 1: vx = y; vy = -x; break;
-                case 2: vx = -x; vy = -y; break;
-                case 3: vx = -y; vy = x; break;
-                default: vx = x; vy = y; break;
-            }
+                Angle = angle,
+                Scale = scale,
+                _prepared = true,
+                _cos = Math.Cos(angle),
+                _sin = Math.Sin(angle),
+                _halfWidth = HalfWidth * scale,
+                _halfHeight = HalfHeight * scale,
+                _heightStep = HeightStep * scale
+            };
+
+            double camTileX = Math.Floor(cameraWorldX);
+            double camTileY = Math.Floor(cameraWorldY);
+            double fracX = cameraWorldX - camTileX;
+            double fracY = cameraWorldY - camTileY;
+
+            // Whole camera tile rotated into view space: this is the anchor the projection
+            // matrix subtracts from every point.
+            p.CameraX = camTileX * p._cos + camTileY * p._sin;
+            p.CameraY = -camTileX * p._sin + camTileY * p._cos;
+
+            // Fractional part of the camera cell, rotated as well, becomes the origin offset.
+            double fracVx = fracX * p._cos + fracY * p._sin;
+            double fracVy = -fracX * p._sin + fracY * p._cos;
+
+            double height = Terrain.SmoothHeight(cameraWorldX, cameraWorldY);
+
+            p.OriginX = viewX + viewWidth / 2 - (int)Math.Round((fracVx - fracVy) * p._halfWidth);
+            p.OriginY = viewY + viewHeight / 2 - (int)Math.Round((fracVx + fracVy) * p._halfHeight)
+                        + (int)Math.Round(height * p._heightStep);
+
+            return p;
         }
 
-        /// <summary>Rotates a view coordinate back into world space.</summary>
-        public static void Unrotate(double vx, double vy, int rotation, out double x, out double y)
+        private void EnsurePrepared()
         {
-            switch (rotation & 3)
-            {
-                case 1: x = -vy; y = vx; break;
-                case 2: x = -vx; y = -vy; break;
-                case 3: x = vy; y = -vx; break;
-                default: x = vx; y = vy; break;
-            }
+            if (_prepared) return;
+
+            double scale = Scale > 0.05 ? Scale : 1.0;
+            _halfWidth = HalfWidth * scale;
+            _halfHeight = HalfHeight * scale;
+            _heightStep = HeightStep * scale;
+            _cos = Math.Cos(Angle);
+            _sin = Math.Sin(Angle);
+            _prepared = true;
         }
 
-        /// <summary>Converts a view-space direction to the world offset it corresponds to.</summary>
-        public static void ViewDirectionToWorld(int rotation, int dvx, int dvy, out int dx, out int dy)
+        /// <summary>Rotates a world coordinate into view space for the given camera angle.</summary>
+        public static void Rotate(double x, double y, double angle, out double vx, out double vy)
         {
-            switch (rotation & 3)
-            {
-                case 1: dx = -dvy; dy = dvx; break;
-                case 2: dx = -dvx; dy = -dvy; break;
-                case 3: dx = dvy; dy = -dvx; break;
-                default: dx = dvx; dy = dvy; break;
-            }
+            double c = Math.Cos(angle);
+            double s = Math.Sin(angle);
+
+            vx = x * c + y * s;
+            vy = -x * s + y * c;
+        }
+
+        /// <summary>Rotates a view coordinate back into world space for the given camera angle.</summary>
+        public static void Unrotate(double vx, double vy, double angle, out double x, out double y)
+        {
+            double c = Math.Cos(angle);
+            double s = Math.Sin(angle);
+
+            x = vx * c - vy * s;
+            y = vx * s + vy * c;
+        }
+
+        /// <summary>Rotates a world coordinate into view space with this projection's cached trig.</summary>
+        public void ToView(double worldX, double worldY, out double vx, out double vy)
+        {
+            EnsurePrepared();
+            vx = worldX * _cos + worldY * _sin;
+            vy = -worldX * _sin + worldY * _cos;
         }
 
         /// <summary>Screen X of a view-space point.</summary>
         public int ScreenX(double vx, double vy)
         {
-            return OriginX + (int)Math.Round((vx - CameraX - (vy - CameraY)) * HalfWidth);
+            EnsurePrepared();
+            return OriginX + (int)Math.Round((vx - CameraX - (vy - CameraY)) * _halfWidth);
         }
 
         /// <summary>Screen Y of a view-space point at the given elevation.</summary>
         public int ScreenY(double vx, double vy, double height)
         {
+            EnsurePrepared();
             return OriginY
-                 + (int)Math.Round((vx - CameraX + (vy - CameraY)) * HalfHeight - height * HeightStep);
+                 + (int)Math.Round((vx - CameraX + (vy - CameraY)) * _halfHeight - height * _heightStep);
         }
 
         /// <summary>Projects a world point with elevation to a screen point.</summary>
         public void Project(double worldX, double worldY, double height, out int sx, out int sy)
         {
             double vx, vy;
-            Rotate(worldX, worldY, Rotation, out vx, out vy);
+            ToView(worldX, worldY, out vx, out vy);
 
             sx = ScreenX(vx, vy);
             sy = ScreenY(vx, vy, height);
@@ -541,42 +612,46 @@ namespace DartScape.Client.Rendering
         /// </summary>
         /// <remarks>
         /// Elevation shifts a point up the screen, so a single unprojection lands on the tile
-        /// that would be there at height zero. Two refinement passes against the real terrain
-        /// height are enough for any click a player can make, because elevation is bounded.
+        /// that would be there at height zero. Iterating the unprojection against the smoothly
+        /// interpolated terrain height converges on the surface point that actually projects
+        /// to the pixel. Sampling the tile's corner height instead (which is what this used to
+        /// do) leaves a slope click on the neighbouring tile, and a ground item drawn on a
+        /// slope is then picked from the wrong tile. Four passes is plenty for the bounded
+        /// elevation in the cache and costs nothing on flat ground, where the first pass hits
+        /// height zero and stops.
         /// </remarks>
         public void ScreenToTile(int screenX, int screenY, out int tileX, out int tileY)
         {
-            UnprojectRaw(screenX, screenY, 0, out tileX, out tileY);
+            EnsurePrepared();
 
-            for (int pass = 0; pass < 2; pass++)
+            double height = 0;
+            double wx = 0;
+            double wy = 0;
+
+            for (int pass = 0; pass < 4; pass++)
             {
-                double height = Terrain.HeightAt(tileX, tileY);
-                if (height == 0) break;
+                UnprojectFloat(screenX, screenY, height, out wx, out wy);
 
-                int rx, ry;
-                UnprojectRaw(screenX, screenY, height, out rx, out ry);
+                double next = Terrain.SmoothHeight(wx, wy);
+                if (Math.Abs(next - height) < 0.01) break;
 
-                if (rx == tileX && ry == tileY) break;
-
-                tileX = rx;
-                tileY = ry;
+                height = next;
             }
+
+            tileX = (int)Math.Floor(wx);
+            tileY = (int)Math.Floor(wy);
         }
 
-        private void UnprojectRaw(int screenX, int screenY, double height, out int tileX, out int tileY)
+        private void UnprojectFloat(int screenX, int screenY, double height, out double wx, out double wy)
         {
             // dx - dy = a, dx + dy = b  =>  dx = (a + b) / 2, dy = (b - a) / 2
-            double a = (double)(screenX - OriginX) / HalfWidth;
-            double b = (double)(screenY - OriginY + height * HeightStep) / HalfHeight;
+            double a = (screenX - OriginX) / _halfWidth;
+            double b = (screenY - OriginY + height * _heightStep) / _halfHeight;
 
             double vx = CameraX + (a + b) * 0.5;
             double vy = CameraY + (b - a) * 0.5;
 
-            double wx, wy;
-            Unrotate(vx, vy, Rotation, out wx, out wy);
-
-            tileX = (int)Math.Floor(wx);
-            tileY = (int)Math.Floor(wy);
+            Unrotate(vx, vy, Angle, out wx, out wy);
         }
     }
 }

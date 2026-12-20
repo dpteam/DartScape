@@ -251,12 +251,19 @@ namespace DartScape.Client.Rendering
                 return;
             }
 
-            int minY = Math.Min(ay, by);
-            int maxY = Math.Max(ay, by);
-            if (y < minY || y > maxY) return;
+            // Normalise the endpoint order before interpolating. The two triangles of a
+            // terrain tile walk their shared diagonal in opposite directions; with truncating
+            // integer division they land on adjacent x values and leave a one-pixel crack that
+            // shows the sky through the ground whenever the camera is rotated off-axis.
+            if (ay > by)
+            {
+                int swapX = ax; ax = bx; bx = swapX;
+                int swapY = ay; ay = by; by = swapY;
+            }
 
-            // Integer interpolation is exact enough here and avoids a float per pixel.
-            int x = ax + (int)((long)(bx - ax) * (y - ay) / (by - ay));
+            if (y < ay || y > by) return;
+
+            int x = ax + (int)Math.Round((double)(bx - ax) * (y - ay) / (by - ay));
 
             if (x < left) left = x;
             if (x > right) right = x;

@@ -390,7 +390,7 @@
 
       if (err) {
         if (err.status === 401) {
-          setLoginStatus('Wrong token. Check config.ini [admin] token.');
+          setLoginStatus('Wrong token. Check server-config.ini [admin] token.');
         } else if (err.status === 429) {
           setLoginStatus('Too many failed attempts. Wait five minutes and try again.');
         } else if (err.status === 403) {

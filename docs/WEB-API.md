@@ -194,7 +194,7 @@ discoverable.
 
 ### Authentication
 
-The admin token lives in `config.ini` as `[admin] token` on first start. The
+The admin token lives in `server-config.ini` as `[admin] token` on first start. The
 browser sends it as:
 
 ```
@@ -330,7 +330,7 @@ Served from `src/DartScape.Web/public` on the public port and from
 |---|---|
 | `/` | `index.html` |
 | `/assets/*` | Static files, `Cache-Control: public, max-age=300` |
-| `/brand.css` | Generated from `config.ini [branding]`, `no-cache`; served on both ports and linked by both `index.html` shells |
+| `/brand.css` | Generated from `server-config.ini [branding]`, `no-cache`; served on both ports and linked by both `index.html` shells |
 | anything else | `404.html` with status 404 |
 
 `brand.css` writes the custom properties both stylesheets read: `--accent`,

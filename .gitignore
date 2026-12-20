@@ -31,12 +31,14 @@ build/out/
 # Live development instance (the top-level bin/ folder)
 #
 # build.cmd stages a ready-to-run server there: binaries, the cache, the web
-# assets and a real config.ini. That whole folder is the working world, so none
-# of it belongs in git -- only config.example.ini documents what a config looks
-# like.
+# assets and the real server-config.ini / client-config.ini files. That whole
+# folder is the working world, so none of it belongs in git -- only the two
+# config examples document what a config looks like.
 # ---------------------------------------------------------------------------
 /bin/
 /config.ini
+/server-config.ini
+/client-config.ini
 /keys/
 /launcher-data/
 /data/accounts/

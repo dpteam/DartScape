@@ -114,7 +114,10 @@ namespace DartScape.Server.Net
                 case Protocol.InFocusChange:
                 case Protocol.InMouseClick:
                 case Protocol.InInterfaceClosed:
-                    // Bookkeeping only; the tick loop already tracks activity.
+                    // Bookkeeping only. GameSession.HandlePacket has already stamped
+                    // LastActivityUtc before dispatch, so InActivity works as a keep-alive
+                    // without this handler doing anything (and without marking the player
+                    // AFK the way InIdle would).
                     break;
 
                 default:

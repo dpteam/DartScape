@@ -67,7 +67,7 @@ namespace DartScape.Web
         /// <param name="restartReason">Describes how this process was started.</param>
         /// <remarks>
         /// Both probes are supplied by the server process rather than read from config:
-        /// "the relay is enabled in config.ini" and "the relay is running" are different
+        /// "the relay is enabled in server-config.ini" and "the relay is running" are different
         /// facts, and the status page used to report the first as if it were the second.
         /// </remarks>
         public WebHost(World world, ServerConfig config, PlayerStore store,

@@ -59,6 +59,7 @@ namespace DartScape.Server.Net
         private int _cleanupStarted;
         private string _remoteAddress = "?";
         private string _remoteAddressKey = "?";
+        private string _closeReason = "connection ended";
 
         public GameSession(Socket socket, World world, ServerConfig config, LoginService login, PlayerStore store)
         {
@@ -268,7 +269,7 @@ namespace DartScape.Server.Net
             }
             finally
             {
-                Close("connection ended");
+                Close(_closeReason);
             }
         }
 
@@ -302,13 +303,38 @@ namespace DartScape.Server.Net
 
         // -- packet loop ------------------------------------------------------
 
+        /// <summary>Why a blocking read stopped.</summary>
+        private enum ReadOutcome
+        {
+            Complete,
+            EndOfStream,
+            Idle
+        }
+
         private void ReadLoop()
         {
             var header = new byte[3];
+            long lastPacketMs = DartScape.Core.TimeUtil.MonotonicMs();
 
             while (!IsClosed)
             {
-                if (!ReadExact(header, 3)) break;
+                // The deadline is checked here as well as on a read timeout. A peer that
+                // dribbles one byte at a time never times out an individual read, but must
+                // still not be able to keep a session alive without completing a packet.
+                if (SessionLiveness.ShouldClose(lastPacketMs, DartScape.Core.TimeUtil.MonotonicMs(),
+                        _config.IdleTimeoutMs))
+                {
+                    NoteIdleDisconnect(lastPacketMs);
+                    break;
+                }
+
+                ReadOutcome outcome = ReadExact(header, 3, lastPacketMs);
+                if (outcome == ReadOutcome.Idle)
+                {
+                    NoteIdleDisconnect(lastPacketMs);
+                    break;
+                }
+                if (outcome == ReadOutcome.EndOfStream) break;
 
                 int opcode = (header[0] ^ _inboundIsaac.NextInt()) & 0xFF;
                 int length = (header[1] << 8) | header[2];
@@ -324,11 +350,32 @@ namespace DartScape.Server.Net
                 // reused buffer let a later packet overwrite the payload of a queued handler
                 // before it ran. Framing is unchanged.
                 var payload = new byte[length];
-                if (length > 0 && !ReadExact(payload, length)) break;
+                if (length > 0)
+                {
+                    outcome = ReadExact(payload, length, lastPacketMs);
+                    if (outcome == ReadOutcome.Idle)
+                    {
+                        NoteIdleDisconnect(lastPacketMs);
+                        break;
+                    }
+                    if (outcome == ReadOutcome.EndOfStream) break;
+                }
+
+                lastPacketMs = DartScape.Core.TimeUtil.MonotonicMs();
 
                 var buffer = new PacketBuffer(payload, 0, length);
                 Dispatch(opcode, buffer);
             }
+        }
+
+        /// <summary>Records an idle close in the log and in the player's save reason.</summary>
+        private void NoteIdleDisconnect(long lastPacketMs)
+        {
+            _closeReason = "idle timeout";
+            Log.Info("Session", "{0} sent no packets for {1} ms (deadline {2}); closing.",
+                _player != null ? _player.Name : _remoteAddress,
+                DartScape.Core.TimeUtil.MonotonicMs() - lastPacketMs,
+                _config.IdleTimeoutMs);
         }
 
         private void Dispatch(int opcode, PacketBuffer buffer)
@@ -343,7 +390,8 @@ namespace DartScape.Server.Net
         private void HandlePacket(Player player, int opcode, PacketBuffer buffer)
         {
             if (player == null || !player.Online) return;
-            player.LastActivityUtc = DateTime.UtcNow;
+            // Every packet counts, including the client's empty activity keep-alive.
+            SessionLiveness.RecordActivity(player, DateTime.UtcNow);
 
             try
             {
@@ -360,16 +408,43 @@ namespace DartScape.Server.Net
             }
         }
 
-        private bool ReadExact(byte[] buffer, int count)
+        /// <summary>
+        /// Reads exactly <paramref name="count"/> bytes, waiting out short silences.
+        /// </summary>
+        /// <remarks>
+        /// Any read timeout used to escape to <see cref="Run"/>'s IOException handler, which
+        /// closed the session. A socket is still usable after a timed-out read, so the bytes
+        /// already read are kept and the read resumes; only a breached idle deadline or a
+        /// genuine end of stream stops it.
+        /// </remarks>
+        private ReadOutcome ReadExact(byte[] buffer, int count, long lastPacketMs)
         {
             int offset = 0;
             while (offset < count)
             {
-                int read = _stream.Read(buffer, offset, count - offset);
-                if (read <= 0) return false;
-                offset += read;
+                try
+                {
+                    int read = _stream.Read(buffer, offset, count - offset);
+                    if (read <= 0) return ReadOutcome.EndOfStream;
+                    offset += read;
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Close() disposed the stream on another thread: an already-handled
+                    // teardown, not a transport failure worth logging as an exception.
+                    return ReadOutcome.EndOfStream;
+                }
+                catch (Exception ex)
+                {
+                    if (!SessionLiveness.IsReadTimeout(ex)) throw;
+                    if (SessionLiveness.ShouldClose(lastPacketMs, DartScape.Core.TimeUtil.MonotonicMs(),
+                            _config.IdleTimeoutMs))
+                    {
+                        return ReadOutcome.Idle;
+                    }
+                }
             }
-            return true;
+            return ReadOutcome.Complete;
         }
 
         // -- sending ----------------------------------------------------------
@@ -509,6 +584,63 @@ namespace DartScape.Server.Net
             {
                 Log.Exception("Session", ex, "Saving " + player.Name + " on disconnect");
             }
+        }
+    }
+
+    /// <summary>
+    /// The rules for deciding when a quiet connection is actually gone.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A read timeout is not a disconnect: it only means no bytes arrived during this
+    /// particular read. A player standing still produces exactly that, once per timeout
+    /// interval, which is why treating the first one as fatal dropped live sessions after
+    /// thirty seconds.
+    /// </para>
+    /// <para>
+    /// The deadline is measured from the last <em>complete packet</em>. Every packet,
+    /// including the client's empty activity packet, moves it forward. Only an unbroken
+    /// silence longer than the configured idle deadline ends the session.
+    /// </para>
+    /// </remarks>
+    public static class SessionLiveness
+    {
+        /// <summary>True when silence has lasted long enough to close the session.</summary>
+        /// <remarks>
+        /// A non-positive timeout disables the check, which is useful for test harnesses
+        /// that drive a session without sending packets.
+        /// </remarks>
+        public static bool ShouldClose(long lastPacketMs, long nowMs, int idleTimeoutMs)
+        {
+            if (idleTimeoutMs <= 0) return false;
+            return nowMs - lastPacketMs >= idleTimeoutMs;
+        }
+
+        /// <summary>
+        /// True only for a read that ran out of time, as opposed to a reset or a broken pipe.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="NetworkStream.Read"/> wraps the socket error in an
+        /// <see cref="IOException"/>; a direct <see cref="SocketException"/> is also accepted
+        /// so the check works if the stream implementation changes.
+        /// </remarks>
+        public static bool IsReadTimeout(Exception ex)
+        {
+            var socket = ex as SocketException;
+            if (socket == null && ex != null) socket = ex.InnerException as SocketException;
+            return socket != null && socket.SocketErrorCode == SocketError.TimedOut;
+        }
+
+        /// <summary>
+        /// Records packet arrival on a player, including a keep-alive.
+        /// </summary>
+        /// <remarks>
+        /// This is deliberately a single point: the admin page shows the idle time from
+        /// here, so a heartbeat must refresh it exactly like a real action.
+        /// </remarks>
+        public static void RecordActivity(Player player, DateTime utcNow)
+        {
+            if (player != null) player.LastActivityUtc = utcNow;
         }
     }
 }

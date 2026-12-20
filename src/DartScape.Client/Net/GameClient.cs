@@ -61,6 +61,27 @@ namespace DartScape.Client.Net
 
         private const int MaxPayload = 8192;
 
+        /// <summary>
+        /// How often a connected client repeats the activity packet when it has sent nothing else.
+        /// </summary>
+        /// <remarks>
+        /// The server reads with a finite timeout and used to drop a session on the first
+        /// one. Ten seconds is well inside the server's idle deadline, so a player standing
+        /// still never reaches it; the cost is one three-byte frame every ten seconds.
+        /// </remarks>
+        public const int KeepAliveIntervalMs = 10000;
+
+        /// <summary>
+        /// The 317 activity packet: empty payload, and the server counts it as activity.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="Protocol.InIdle"/> means the player is actually away from the keyboard,
+        /// and <see cref="Protocol.InFocusChange"/> only fires on a window focus change.
+        /// <c>InActivity</c> is the one opcode whose meaning is "still connected here",
+        /// so reusing it needs no protocol extension on either side.
+        /// </remarks>
+        public const int KeepAliveOpcode = Protocol.InActivity;
+
         private readonly ClientConfig _config;
         private readonly ClientWorld _world;
 
@@ -70,6 +91,11 @@ namespace DartScape.Client.Net
         private IsaacRandom _outboundIsaac;
         private readonly object _writeLock = new object();
         private volatile bool _closed;
+
+        // Monotonic timestamp of the last frame actually written, used by the keep-alive.
+        // On x86 a 64-bit field can tear, so both reads and writes go through Interlocked
+        // even though the writer holds _writeLock and the reader is the UI thread.
+        private long _lastSendMs;
 
         // Incremented on every connect attempt and on disconnect; a worker or reader from an
         // older generation must not overwrite the state of the current one.
@@ -214,6 +240,7 @@ namespace DartScape.Client.Net
             int generation = Interlocked.Increment(ref _generation);
             _closed = false;
             _lastError = null;
+            Interlocked.Exchange(ref _lastSendMs, DartScape.Core.TimeUtil.MonotonicMs());
 
             RequestSessionReset();
 
@@ -298,6 +325,11 @@ namespace DartScape.Client.Net
                 // ArgumentOutOfRangeException, which is exactly the failure this used to
                 // produce the instant login succeeded.
                 stream.ReadTimeout = Timeout.Infinite;
+
+                // Start the heartbeat from the moment the session is usable, not from the
+                // first Pump after login: the handshake itself sent bytes on the stream but
+                // not through Send(), which is the only place that stamps _lastSendMs.
+                Interlocked.Exchange(ref _lastSendMs, DartScape.Core.TimeUtil.MonotonicMs());
                 SetStateIfCurrent(generation, ConnectionState.Connected, null);
 
                 _reader = new Thread(() => ReadLoop(generation, socket, stream, inbound))
@@ -642,6 +674,7 @@ namespace DartScape.Client.Net
                 try
                 {
                     stream.Write(frame, 0, frame.Length);
+                    Interlocked.Exchange(ref _lastSendMs, DartScape.Core.TimeUtil.MonotonicMs());
                 }
                 catch (IOException)
                 {
@@ -659,6 +692,41 @@ namespace DartScape.Client.Net
             }
 
             if (failed) CloseCurrentTransport();
+        }
+
+        /// <summary>
+        /// True once an otherwise silent connection is due for a keep-alive.
+        /// </summary>
+        /// <remarks>
+        /// Kept as a pure function so the timing can be tested without a socket. Any
+        /// outbound packet resets the timer, so walking or chatting suppresses heartbeats
+        /// instead of stacking them on top of real traffic.
+        /// </remarks>
+        public static bool ShouldSendKeepAlive(long lastSendMs, long nowMs, int intervalMs)
+        {
+            if (intervalMs <= 0) return false;
+            return nowMs - lastSendMs >= intervalMs;
+        }
+
+        /// <summary>
+        /// Sends the activity packet when the connection has been quiet for an interval.
+        /// </summary>
+        /// <remarks>
+        /// Called from <see cref="Pump"/>, which the window invokes once per frame and the
+        /// tests invoke in place of the frame timer. A dedicated thread would add a timer
+        /// and a lifetime to manage; the frame tick is already guaranteed to run for as
+        /// long as the client is displaying the world.
+        /// </remarks>
+        private void TickKeepAlive()
+        {
+            if (_closed || _state != ConnectionState.Connected) return;
+
+            long lastSendMs = Interlocked.Read(ref _lastSendMs);
+            if (!ShouldSendKeepAlive(lastSendMs, DartScape.Core.TimeUtil.MonotonicMs(), KeepAliveIntervalMs)) return;
+
+            // A null writer produces a three-byte frame: opcode plus a zero length. The
+            // server dispatches it like any other packet and refreshes LastActivityUtc.
+            Send(KeepAliveOpcode, null);
         }
 
         /// <summary>
@@ -895,6 +963,10 @@ namespace DartScape.Client.Net
 
                 processed++;
             }
+
+            // Outside every lock: Send takes _writeLock, and the heartbeat must keep
+            // running even when there were no inbound packets to decode this frame.
+            TickKeepAlive();
 
             return processed;
         }

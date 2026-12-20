@@ -31,6 +31,8 @@ namespace DartScape.Client.Rendering
         private static readonly int TextColour = unchecked((int)0xFFE8E8E8);
         private static readonly int MutedColour = unchecked((int)0xFFA0A8B4);
         private static readonly int AccentColour = unchecked((int)0xFFFFD24A);
+        private static readonly int ActionColour = unchecked((int)0xFFFFF0B0);
+        private static readonly int MenuHoverBg = Framebuffer.Argb(255, 92, 74, 40);
 
         /// <summary>Names of the sidebar tabs, in display order.</summary>
         public static readonly string[] Tabs = { "Skills", "Inventory", "Equipment", "Magic", "Prayer", "Options" };
@@ -43,25 +45,60 @@ namespace DartScape.Client.Rendering
         /// </remarks>
         public const int TopBarHeight = 22;
 
+        /// <summary>Size of the minimap overlay in the corner of the world view.</summary>
+        public const int MinimapSize = 144;
+
+        /// <summary>Margin between the minimap and the view edges.</summary>
+        public const int MinimapMargin = 6;
+
+        /// <summary>
+        /// Rectangle the minimap occupies inside the world view, shared by the renderer and
+        /// the input code so a click on the map lands where the map is actually drawn.
+        /// </summary>
+        public static LoginRect MinimapBounds(int viewWidth)
+        {
+            return new LoginRect
+            {
+                X = viewWidth - MinimapSize - MinimapMargin,
+                Y = TopBarHeight + MinimapMargin,
+                Width = MinimapSize,
+                Height = MinimapSize
+            };
+        }
+
         public Hud(FontRenderer text)
         {
             _text = text;
         }
 
         /// <summary>Draws the whole interface.</summary>
-        public void Draw(Framebuffer target, ClientWorld world, int width, int height, string statusLine)
+        /// <param name="statusLine">Transient text shown in the top bar, such as chat input.</param>
+        /// <param name="actionText">
+        /// The action a click would perform on whatever is under the cursor, shown top-left
+        /// the way the original shows its hover action.
+        /// </param>
+        public void Draw(Framebuffer target, ClientWorld world, int width, int height, string statusLine,
+            string actionText = null)
         {
             DrawChatBox(target, world, 0, height - ChatHeight, width - SidebarWidth, ChatHeight);
             DrawSidebar(target, world, width - SidebarWidth, 0, SidebarWidth, height);
-            DrawTopBar(target, world, 0, 0, width - SidebarWidth, TopBarHeight, statusLine);
+            DrawTopBar(target, world, 0, 0, width - SidebarWidth, TopBarHeight, statusLine, actionText);
         }
 
-        private void DrawTopBar(Framebuffer target, ClientWorld world, int x, int y, int width, int height, string status)
+        private void DrawTopBar(Framebuffer target, ClientWorld world, int x, int y, int width, int height, string status,
+            string actionText)
         {
             target.FillRect(x, y, width, height, HeaderBg);
             target.FillRect(x, y + height - 1, width, 1, PanelEdge);
 
-            _text.Draw(target, "DartScape", x + 8, y + 3, AccentColour, FontRenderer.Size.Bold);
+            if (!string.IsNullOrEmpty(actionText) && string.IsNullOrEmpty(status))
+            {
+                _text.Draw(target, actionText, x + 8, y + 3, ActionColour, FontRenderer.Size.Small);
+            }
+            else
+            {
+                _text.Draw(target, "DartScape", x + 8, y + 3, AccentColour, FontRenderer.Size.Bold);
+            }
 
             if (world.Me != null)
             {
@@ -110,7 +147,7 @@ namespace DartScape.Client.Rendering
 
             if (world.Chat.Count == 0)
             {
-                _text.Draw(target, "Welcome to DartScape. Click the world to walk, or press Enter to chat.",
+                _text.Draw(target, "WASD/arrows or click to walk. Enter to chat, Esc for menu.",
                     x + 6, y + height - 20, MutedColour, FontRenderer.Size.Small);
             }
         }
@@ -145,7 +182,154 @@ namespace DartScape.Client.Rendering
                 case 0: DrawSkills(target, world, x, contentY, width); break;
                 case 1: DrawInventory(target, world, x, contentY, width); break;
                 case 2: DrawEquipment(target, world, x, contentY, width); break;
+                case 5: DrawOptions(target, world, x, contentY, width); break;
                 default: DrawPlaceholder(target, x, contentY, width, Tabs[activeTab]); break;
+            }
+        }
+
+        /// <summary>
+        /// Draws the Options tab: a key reference plus the switches that change how the
+        /// camera and controls behave.
+        /// </summary>
+        private void DrawOptions(Framebuffer target, ClientWorld world, int x, int y, int width)
+        {
+            _text.Draw(target, "Controls", x + 10, y + 2, AccentColour, FontRenderer.Size.Small);
+
+            string[] help =
+            {
+                "WASD / Arrows - walk",
+                "Q / E - rotate camera",
+                "Wheel - zoom",
+                "Middle-drag - rotate",
+                "Right-click - options menu",
+                "R - toggle run",
+                "Enter - chat",
+                "Esc - game menu"
+            };
+
+            int lineY = y + 20;
+            for (int i = 0; i < help.Length; i++)
+            {
+                _text.Draw(target, help[i], x + 10, lineY, MutedColour, FontRenderer.Size.Small);
+                lineY += 13;
+            }
+
+            OptionsLayout layout = OptionsLayout.For(x);
+            DrawOptionButton(target, layout.RunToggle, "Run: " + (world.RunEnabled ? "On" : "Off"),
+                world.RunEnabled);
+
+            // Zoom row: minus, current value (click to reset), plus.
+            DrawOptionButton(target, layout.ZoomMinus, "-", false);
+            DrawOptionButton(target, layout.ZoomValue, "Zoom " + (int)Math.Round(world.CameraZoom * 100) + "%", false);
+            DrawOptionButton(target, layout.ZoomPlus, "+", false);
+
+            DrawOptionButton(target, layout.FaceNorth, "Face north", false);
+            DrawOptionButton(target, layout.ShowFps, "Show FPS: " + (world.ShowFps ? "On" : "Off"), world.ShowFps);
+        }
+
+        private void DrawOptionButton(Framebuffer target, LoginRect r, string text, bool active)
+        {
+            target.FillRect(r.X, r.Y, r.Width, r.Height, active ? PanelEdge : HeaderBg);
+            target.DrawRect(r.X, r.Y, r.Width, r.Height, Framebuffer.Argb(140, 90, 96, 108));
+            _text.DrawCentred(target, text, r.X, r.Y + (r.Height - 12) / 2, r.Width,
+                active ? AccentColour : TextColour, FontRenderer.Size.Small);
+        }
+
+        /// <summary>Draws the pause / game menu overlay.</summary>
+        public void DrawPause(Framebuffer target, int width, int height)
+        {
+            target.BlendRect(0, 0, width, height, Framebuffer.Argb(165, 8, 12, 18));
+
+            PauseLayout layout = PauseLayout.For(width, height);
+            LoginRect p = layout.Panel;
+
+            target.BlendRect(p.X + 3, p.Y + 3, p.Width, p.Height, Framebuffer.Argb(120, 0, 0, 0));
+            target.BlendRect(p.X, p.Y, p.Width, p.Height, Framebuffer.Argb(242, 34, 38, 48));
+            target.DrawRect(p.X, p.Y, p.Width, p.Height, PanelEdge);
+
+            _text.DrawCentred(target, "Game Menu", p.X, p.Y + 12, p.Width, AccentColour, FontRenderer.Size.Bold);
+            _text.DrawCentred(target, "ESC to resume", p.X, p.Y + 32, p.Width, MutedColour, FontRenderer.Size.Small);
+
+            DrawPauseButton(target, layout.Resume, "Resume", true);
+            DrawPauseButton(target, layout.Options, "Options", false);
+            DrawPauseButton(target, layout.Logout, "Log out", false);
+            DrawPauseButton(target, layout.Quit, "Exit to desktop", false);
+        }
+
+        private void DrawPauseButton(Framebuffer target, LoginRect r, string text, bool primary)
+        {
+            target.FillRect(r.X, r.Y, r.Width, r.Height, primary ? Framebuffer.Rgb(58, 92, 140) : HeaderBg);
+            target.DrawRect(r.X, r.Y, r.Width, r.Height, primary ? Framebuffer.Argb(255, 200, 170, 74) : PanelEdge);
+            _text.DrawCentred(target, text, r.X, r.Y + (r.Height - 13) / 2, r.Width,
+                primary ? unchecked((int)0xFFFFFFFF) : TextColour, FontRenderer.Size.Normal);
+        }
+
+        /// <summary>Measures a context menu and places it inside the canvas.</summary>
+        public ContextMenuGeometry MeasureContextMenu(IList<MenuEntry> entries, int anchorX, int anchorY,
+            int canvasWidth, int canvasHeight)
+        {
+            int count = entries == null ? 0 : entries.Count;
+
+            int width = (int)Math.Ceiling(_text.Measure("Choose Option", FontRenderer.Size.Small).Width) + 16;
+            for (int i = 0; i < count; i++)
+            {
+                int w = (int)Math.Ceiling(_text.Measure(entries[i].Text, FontRenderer.Size.Small).Width) + 16;
+                if (w > width) width = w;
+            }
+
+            if (width < 96) width = 96;
+
+            const int headerHeight = 18;
+            const int rowHeight = 16;
+            int height = headerHeight + count * rowHeight + 4;
+
+            int x = anchorX;
+            int y = anchorY;
+            if (x + width > canvasWidth - 4) x = canvasWidth - width - 4;
+            if (y + height > canvasHeight - 4) y = canvasHeight - height - 4;
+            if (x < 4) x = 4;
+            if (y < 4) y = 4;
+
+            return new ContextMenuGeometry
+            {
+                X = x,
+                Y = y,
+                Width = width,
+                Height = height,
+                HeaderHeight = headerHeight,
+                RowHeight = rowHeight,
+                Count = count
+            };
+        }
+
+        /// <summary>Draws an open context menu with the hovered row highlighted.</summary>
+        public void DrawContextMenu(Framebuffer target, IList<MenuEntry> entries, ContextMenuGeometry geometry,
+            int mouseX, int mouseY)
+        {
+            if (entries == null || entries.Count == 0) return;
+
+            ContextMenuGeometry g = geometry;
+
+            target.BlendRect(g.X + 3, g.Y + 3, g.Width, g.Height, Framebuffer.Argb(110, 0, 0, 0));
+            target.FillRect(g.X, g.Y, g.Width, g.Height, Framebuffer.Argb(246, 42, 46, 56));
+            target.DrawRect(g.X, g.Y, g.Width, g.Height, PanelEdge);
+
+            target.FillRect(g.X + 1, g.Y + 1, g.Width - 2, g.HeaderHeight - 1, HeaderBg);
+            _text.Draw(target, "Choose Option", g.X + 6, g.Y + 2, AccentColour, FontRenderer.Size.Small);
+
+            int hover = g.RowAt(mouseX, mouseY);
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                LoginRect row = g.RowRect(i);
+                bool active = i == hover;
+                if (active) target.FillRect(row.X, row.Y, row.Width, row.Height, MenuHoverBg);
+
+                int colour = active ? AccentColour
+                    : entries[i].Kind == MenuKind.Cancel ? MutedColour
+                    : TextColour;
+
+                _text.Draw(target, entries[i].Text, row.X + 5, row.Y + 1, colour, FontRenderer.Size.Small);
             }
         }
 
@@ -373,6 +557,129 @@ namespace DartScape.Client.Rendering
                 PasswordField = new LoginRect { X = panelX, Y = panelY + 68, Width = panelWidth, Height = 24 },
                 Button = new LoginRect { X = panelX, Y = panelY + 112, Width = panelWidth, Height = 32 }
             };
+        }
+    }
+
+    /// <summary>What a click on the pause overlay selected.</summary>
+    public enum PauseAction
+    {
+        None,
+        Resume,
+        Options,
+        Logout,
+        Quit
+    }
+
+    /// <summary>
+    /// Geometry of the pause / game menu overlay, shared by its renderer and hit test.
+    /// </summary>
+    public struct PauseLayout
+    {
+        public LoginRect Panel;
+        public LoginRect Resume;
+        public LoginRect Options;
+        public LoginRect Logout;
+        public LoginRect Quit;
+
+        public static PauseLayout For(int width, int height)
+        {
+            const int panelWidth = 260;
+            const int buttonHeight = 34;
+            const int gap = 10;
+            const int buttonCount = 4;
+            const int panelHeight = 54 + buttonCount * buttonHeight + (buttonCount - 1) * gap + 20;
+
+            int panelX = (width - panelWidth) / 2;
+            int panelY = (height - panelHeight) / 2;
+
+            int buttonX = panelX + 24;
+            int buttonWidth = panelWidth - 48;
+            int firstY = panelY + 54;
+
+            return new PauseLayout
+            {
+                Panel = new LoginRect { X = panelX, Y = panelY, Width = panelWidth, Height = panelHeight },
+                Resume = new LoginRect { X = buttonX, Y = firstY, Width = buttonWidth, Height = buttonHeight },
+                Options = new LoginRect { X = buttonX, Y = firstY + buttonHeight + gap, Width = buttonWidth, Height = buttonHeight },
+                Logout = new LoginRect { X = buttonX, Y = firstY + 2 * (buttonHeight + gap), Width = buttonWidth, Height = buttonHeight },
+                Quit = new LoginRect { X = buttonX, Y = firstY + 3 * (buttonHeight + gap), Width = buttonWidth, Height = buttonHeight }
+            };
+        }
+
+        public PauseAction Hit(int x, int y)
+        {
+            if (Resume.Contains(x, y)) return PauseAction.Resume;
+            if (Options.Contains(x, y)) return PauseAction.Options;
+            if (Logout.Contains(x, y)) return PauseAction.Logout;
+            if (Quit.Contains(x, y)) return PauseAction.Quit;
+            return PauseAction.None;
+        }
+    }
+
+    /// <summary>
+    /// Geometry of the clickable rows in the Options tab, shared by the renderer and the
+    /// hit test exactly like <see cref="LoginLayout"/>.
+    /// </summary>
+    public struct OptionsLayout
+    {
+        public LoginRect RunToggle;
+        public LoginRect ZoomMinus;
+        public LoginRect ZoomValue;
+        public LoginRect ZoomPlus;
+        public LoginRect FaceNorth;
+        public LoginRect ShowFps;
+
+        public static OptionsLayout For(int sidebarX)
+        {
+            int x = sidebarX + 10;
+            int width = Hud.SidebarWidth - 20;
+            int y = 158;
+
+            return new OptionsLayout
+            {
+                RunToggle = new LoginRect { X = x, Y = y, Width = width, Height = 24 },
+                ZoomMinus = new LoginRect { X = x, Y = y + 34, Width = 34, Height = 24 },
+                ZoomValue = new LoginRect { X = x + 36, Y = y + 34, Width = width - 72, Height = 24 },
+                ZoomPlus = new LoginRect { X = x + width - 34, Y = y + 34, Width = 34, Height = 24 },
+                FaceNorth = new LoginRect { X = x, Y = y + 68, Width = width, Height = 24 },
+                ShowFps = new LoginRect { X = x, Y = y + 102, Width = width, Height = 24 }
+            };
+        }
+    }
+
+    /// <summary>
+    /// Placement of an open context menu: the header, then one row per entry in display
+    /// order. Working from the same struct for drawing and row picking keeps the two in step.
+    /// </summary>
+    public struct ContextMenuGeometry
+    {
+        public int X;
+        public int Y;
+        public int Width;
+        public int Height;
+        public int HeaderHeight;
+        public int RowHeight;
+        public int Count;
+
+        public LoginRect RowRect(int index)
+        {
+            return new LoginRect
+            {
+                X = X + 1,
+                Y = Y + HeaderHeight + index * RowHeight,
+                Width = Width - 2,
+                Height = RowHeight
+            };
+        }
+
+        public int RowAt(int px, int py)
+        {
+            if (px < X || px >= X + Width) return -1;
+            if (py < Y + HeaderHeight || py >= Y + HeaderHeight + Count * RowHeight) return -1;
+
+            int row = (py - Y - HeaderHeight) / RowHeight;
+            if (row < 0 || row >= Count) return -1;
+            return row;
         }
     }
 }

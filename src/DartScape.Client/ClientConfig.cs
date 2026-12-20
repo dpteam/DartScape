@@ -1,9 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
+using DartScape.Core.Diagnostics;
 
 namespace DartScape.Client
 {
-    /// <summary>Client-side configuration, loaded from <c>config.ini</c> next to the exe.</summary>
+    /// <summary>Client-side configuration, loaded from <c>client-config.ini</c> next to the exe.</summary>
     public sealed class ClientConfig
     {
         public string Host = "127.0.0.1";
@@ -23,7 +24,7 @@ namespace DartScape.Client
         /// </summary>
         /// <remarks>
         /// The launcher sends the theme it saved, so the value arrives already whitelisted.
-        /// The normalisation still belongs here: a hand-edited <c>config.ini</c> is the one
+        /// The normalisation still belongs here: a hand-edited <c>client-config.ini</c> is the one
         /// input the launcher does not control, and an unknown theme must not silently
         /// render as whatever the first palette lookup happens to be.
         /// </remarks>
@@ -36,7 +37,17 @@ namespace DartScape.Client
         public static ClientConfig Load(string baseDir)
         {
             var config = new ClientConfig();
-            string path = System.IO.Path.Combine(baseDir, "config.ini");
+            string path = System.IO.Path.Combine(baseDir, "client-config.ini");
+            string legacyPath = System.IO.Path.Combine(baseDir, "config.ini");
+
+            // Older installations only have config.ini. Keep reading it when the split
+            // file is absent so an upgraded client still finds its server and theme;
+            // the build script migrates the legacy file on the next build.
+            if (!System.IO.File.Exists(path) && System.IO.File.Exists(legacyPath))
+            {
+                Log.Warning("Config", "client-config.ini not found; using legacy config.ini. Rename it to client-config.ini.");
+                path = legacyPath;
+            }
 
             var ini = Core.Configuration.IniConfig.Load(path, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {

@@ -201,10 +201,11 @@ namespace DartScape.Tests
                 Harness.NotNull(TextEncoding.ValidatePlayerName("Da<rt"), "angle bracket");
             });
 
-            Harness.Test("display names are normalised consistently", () =>
+            Harness.Test("display names keep the case the player typed", () =>
             {
-                Harness.Equal("Dart Power", TextEncoding.DisplayName("dart power"), "two words");
-                Harness.Equal("Dart", TextEncoding.DisplayName("  DART  "), "trimmed");
+                Harness.Equal("dart power", TextEncoding.DisplayName("dart power"), "two words unchanged");
+                Harness.Equal("DART", TextEncoding.DisplayName("  DART  "), "trimmed, case kept");
+                Harness.Equal("DartPower", TextEncoding.DisplayName("DartPower"), "mixed case preserved");
                 Harness.Equal("dart", TextEncoding.NormaliseName("  DART "), "key");
             });
         }

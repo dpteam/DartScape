@@ -62,13 +62,27 @@ client\DartScape.Launcher.exe
 Type a name and a password — the account is created on first login — and press
 **Play**.
 
+In game:
+
+* **Click** a tile, NPC, item or other player — the top bar shows what the click
+  will do (Walk here, Talk-to, Attack, Pick up) and the click performs it.
+* **Right-click** opens the full context menu: every NPC option, Walk here, and
+  Use/Drop for inventory items.
+* **WASD** or the **arrow keys** walk relative to the screen.
+* **Q / E** or **middle-button drag** rotate the camera continuously; the **mouse
+  wheel** zooms (70%–160%).
+* **Click the minimap** to walk to that spot.
+* **Enter** opens chat, **R** toggles run, **F1–F6** switch sidebar tabs, and
+  **Esc** opens the game menu (Resume, Options, Log out, Exit to desktop). The
+  Options tab also holds camera zoom, Face north, Show FPS and Run toggles.
+
 ### Hosting
 
 ```
 server\DartScape.Server.exe
 ```
 
-First start writes `config.ini`, generates the login key, and prints an admin
+First start writes `server-config.ini`, generates the login key, and prints an admin
 token. Then:
 
 ```
@@ -88,14 +102,15 @@ run.cmd client   # start the client
 ```
 
 `build.cmd` produces a **ready-to-run instance in `bin\`**: assemblies, web
-assets, the 317 cache, `config.ini`, and the `data\`, `logs\` and `keys\`
-folders. That folder *is* the development world — start it, play in it, keep the
-characters between builds.
+assets, the 317 cache, `server-config.ini` and `client-config.ini`, and the
+`data\`, `logs\` and `keys\` folders. That folder *is* the development world —
+start it, play in it, keep the characters between builds.
 
-A rebuild never touches `config.ini`, `data\`, `keys\` or `logs\`, so the local
-world survives. The whole `bin\` tree is gitignored: binaries, the cache copy and
-the live world never enter the repository. Only `config.example.ini` is
-committed, as the documented template.
+A rebuild never touches `server-config.ini`, `client-config.ini`, `data\`,
+`keys\` or `logs\`, so the local world survives. The whole `bin\` tree is
+gitignored: binaries, the cache copy and the live world never enter the
+repository. Only `server-config.example.ini` and `client-config.example.ini`
+are committed, as the documented templates.
 
 ```powershell
 build.cmd -Clean        # wipe bin\ build output, keep the world
@@ -172,8 +187,8 @@ dotnet build DartScape.slnx -c Release
 tests\DartScape.Tests\bin\Release\net40\DartScape.Tests.exe --cache assets\cache317
 ```
 
-258 tests, no test framework — the harness is a hundred lines and runs on 4.0.
-243 run without any arguments, 10 need the cache (`--cache assets\cache317`) and
+286 tests, no test framework — the harness is a hundred lines and runs on 4.0.
+271 run without any arguments, 10 need the cache (`--cache assets\cache317`) and
 5 need a running server (`--live 127.0.0.1:43594`). They cover the wire format,
 the crypto, the cache, the game model and the infrastructure. The cache tests
 run against the real 11 MB cache in the repository, which is what caught the
@@ -201,7 +216,8 @@ tests/          the test runner
 tools/          build checks, packaging, firewall, icon generation
 docs/           architecture, deployment, pipeline, porting, requests, web API
 assets/         logo, icons, and the 317 cache
-config.example.ini   documented config template
+server-config.example.ini  documented server config template
+client-config.example.ini  documented client config template
 build.cmd       build everything and stage bin\
 run.cmd         start the server, client or launcher from bin\
 ```
@@ -209,10 +225,11 @@ run.cmd         start the server, client or launcher from bin\
 `refs/` holds the upstream reference implementations that were studied to build
 this; it is excluded from version control and from every package.
 
-`bin/` is the working world. It holds binaries, a cache copy, `config.ini` with
-the admin token, the RSA key, and every account and character. None of it is in
-git — which is the point: a `git clean -xdf` cannot delete your test world,
-because it was never tracked in the first place.
+`bin/` is the working world. It holds binaries, a cache copy,
+`server-config.ini` with the admin token, `client-config.ini`, the RSA key, and
+every account and character. None of it is in git — which is the point: a
+`git clean -xdf` cannot delete your test world, because it was never tracked in
+the first place.
 
 ## Licence and attribution
 

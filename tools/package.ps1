@@ -83,7 +83,7 @@ function Copy-ProjectOutput([string]$project, [string]$destination) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     # Strip any local runtime state that a test run may have created.
-    foreach ($state in @('logs', 'data', 'launcher-data', 'config.ini', 'keys')) {
+    foreach ($state in @('logs', 'data', 'launcher-data', 'server-config.ini', 'client-config.ini', 'config.ini', 'keys')) {
         $path = Join-Path $destination $state
         if (Test-Path $path) { Remove-Item -Path $path -Recurse -Force }
     }
@@ -179,8 +179,8 @@ dir = logs
 console = true
 '@
 
-Set-Content -Path (Join-Path $serverDir 'config.ini') -Value $serverConfig -Encoding UTF8
-Write-Host '  staged config.ini'
+Set-Content -Path (Join-Path $serverDir 'server-config.ini') -Value $serverConfig -Encoding UTF8
+Write-Host '  staged server-config.ini'
 
 # --- client package --------------------------------------------------------
 
@@ -209,8 +209,8 @@ theme = light
 revision = 317
 '@
 
-Set-Content -Path (Join-Path $clientDir 'config.ini') -Value $clientConfig -Encoding UTF8
-Write-Host '  staged config.ini'
+Set-Content -Path (Join-Path $clientDir 'client-config.ini') -Value $clientConfig -Encoding UTF8
+Write-Host '  staged client-config.ini'
 
 # --- read-me ---------------------------------------------------------------
 
@@ -233,7 +233,7 @@ PLAYING
 HOSTING
 -------
 1. Open server\DartScape.Server.exe and let it start once. It writes
-   server\config.ini and prints an admin token to the console.
+   server\server-config.ini and prints an admin token to the console.
 2. Forward exactly one TCP port on your router:
 
      43594   game
@@ -242,7 +242,7 @@ HOSTING
    They are local-network services: reach the status site through Nginx Proxy
    Manager on the LAN, and the admin panel directly on the LAN.
 3. From the server folder, run tools\firewall.ps1 (or tools\firewall.cmd) to
-   open the firewall rules. It reads the ports from server\config.ini.
+   open the firewall rules. It reads the ports from server\server-config.ini.
 
 REQUIREMENTS
 ------------

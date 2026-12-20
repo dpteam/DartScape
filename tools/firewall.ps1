@@ -12,9 +12,10 @@
                                                 another machine)
         tools\firewall.cmd -Remove             delete the DartScape rules
 
-    Ports are read from config.ini when it exists, so the rules always match the
-    server's actual configuration rather than a copy of it that drifts. The relay
-    rule is skipped when [relay] enabled = false.
+    Ports are read from server-config.ini when it exists, so the rules always
+    match the server's actual configuration rather than a copy of it that drifts.
+    A legacy config.ini is still accepted as a fallback for older deployments.
+    The relay rule is skipped when [relay] enabled = false.
 #>
 [CmdletBinding()]
 param(
@@ -66,6 +67,10 @@ $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptDir '..'))
 
 if ([string]::IsNullOrEmpty($ConfigPath)) {
     $candidates = @(
+        (Join-Path $repoRoot 'server-config.ini'),
+        (Join-Path $repoRoot 'bin\server-config.ini'),
+        (Join-Path $repoRoot 'artifacts\dist\server\server-config.ini'),
+        (Join-Path $repoRoot 'src\DartScape.Server\bin\Release\net40\server-config.ini'),
         (Join-Path $repoRoot 'config.ini'),
         (Join-Path $repoRoot 'bin\config.ini'),
         (Join-Path $repoRoot 'artifacts\dist\server\config.ini'),
@@ -117,7 +122,7 @@ if ($ConfigPath -and (Test-Path $ConfigPath)) {
     }
 }
 else {
-    Write-Host 'No config.ini found; using the default ports.' -ForegroundColor Yellow
+    Write-Host 'No server-config.ini (or legacy config.ini) found; using the default ports.' -ForegroundColor Yellow
 }
 
 # --- rule definitions ------------------------------------------------------

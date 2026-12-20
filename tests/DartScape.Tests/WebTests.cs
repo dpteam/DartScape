@@ -518,7 +518,7 @@ namespace DartScape.Tests
         {
             string dir = Path.Combine(Path.GetTempPath(), "dartscape-web-tests-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
-            File.WriteAllText(Path.Combine(dir, "config.ini"), iniText, Encoding.UTF8);
+            File.WriteAllText(Path.Combine(dir, "server-config.ini"), iniText, Encoding.UTF8);
             return dir;
         }
 

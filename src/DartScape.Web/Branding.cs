@@ -37,7 +37,7 @@ namespace DartScape.Web
         {
             var css = new StringBuilder(1024);
 
-            css.AppendLine("/* DartScape brand overrides, generated from config.ini [branding]. */");
+            css.AppendLine("/* DartScape brand overrides, generated from server-config.ini [branding]. */");
             css.AppendLine("/* Edit the config, not this file: it is rewritten on every request. */");
 
             if (config == null)

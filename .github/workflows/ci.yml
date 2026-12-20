@@ -34,7 +34,9 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
-          cache: true
+          # No `cache: true`: setup-dotnet's cache looks for packages.lock.json, and this
+          # solution has no lock file (it has no PackageReferences at all - only the BCL).
+          # Enabling it fails the job with "Dependencies lock file is not found".
 
       - name: Show SDK info
         run: dotnet --info

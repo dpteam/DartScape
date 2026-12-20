@@ -8,7 +8,8 @@
 
       * collects every assembly into one folder instead of one per project
       * copies the web assets and the 317 cache next to the binaries
-      * writes config.ini on first run, and never overwrites it afterwards
+      * writes server-config.ini and client-config.ini on first run (migrating a
+        legacy config.ini when present), and never overwrites them afterwards
       * creates data\ and logs\ so the server has somewhere to write
 
     The whole bin\ folder is gitignored. It is the live world: config, keys,
@@ -110,14 +111,14 @@ if ($Clean -and (Test-Path $binDir)) {
     # Keep the world: wiping a live server's characters because someone asked for
     # a clean build would be a genuinely awful surprise. launcher-data holds the
     # launcher's saved settings (including the saved password), so keep it too.
-    $preserve = @('data', 'logs', 'config.ini', 'keys', 'launcher-data')
+    $preserve = @('data', 'logs', 'config.ini', 'server-config.ini', 'client-config.ini', 'keys', 'launcher-data')
 
     foreach ($item in Get-ChildItem -Path $binDir -Force) {
         if ($preserve -contains $item.Name) { continue }
         Remove-Item -Path $item.FullName -Recurse -Force
     }
 
-    Write-Ok 'removed build output, kept data\, logs\, keys\, config.ini and launcher-data'
+    Write-Ok 'removed build output, kept data\, logs\, keys\, config files and launcher-data'
 }
 
 # --- build -----------------------------------------------------------------
@@ -204,19 +205,33 @@ else {
 
 Write-Step 'Configuration'
 
-$configPath = Join-Path $binDir 'config.ini'
-$examplePath = Join-Path $repoRoot 'config.example.ini'
+$legacyConfig = Join-Path $binDir 'config.ini'
 
-if (Test-Path $configPath) {
-    # Never overwrite: this file holds the admin token and the operator's ports.
-    Write-Ok 'config.ini already exists, left alone'
-}
-elseif (Test-Path $examplePath) {
-    Copy-Item -Path $examplePath -Destination $configPath -Force
-    Write-Ok 'wrote config.ini from config.example.ini'
-}
-else {
-    Write-Host '    WARNING: no config.example.ini; the server will write its own defaults.' -ForegroundColor Yellow
+foreach ($config in @(
+    @{ Name = 'server-config.ini'; Example = 'server-config.example.ini' },
+    @{ Name = 'client-config.ini'; Example = 'client-config.example.ini' }
+)) {
+    $configPath = Join-Path $binDir $config.Name
+    $examplePath = Join-Path $repoRoot $config.Example
+
+    if (Test-Path $configPath) {
+        # Never overwrite: the server file holds the admin token and the operator's
+        # ports, and the client file may hold a custom server or theme.
+        Write-Ok ("{0} already exists, left alone" -f $config.Name)
+    }
+    elseif (Test-Path $legacyConfig) {
+        # One-time migration from the pre-split name. The old file is kept rather
+        # than deleted so nothing is lost if the operator still needs it.
+        Copy-Item -Path $legacyConfig -Destination $configPath -Force
+        Write-Ok ("migrated legacy config.ini to {0}" -f $config.Name)
+    }
+    elseif (Test-Path $examplePath) {
+        Copy-Item -Path $examplePath -Destination $configPath -Force
+        Write-Ok ("wrote {0} from {1}" -f $config.Name, $config.Example)
+    }
+    else {
+        Write-Host ("    WARNING: no {0}; the program will write its own defaults." -f $config.Example) -ForegroundColor Yellow
+    }
 }
 
 # --- runtime folders -------------------------------------------------------

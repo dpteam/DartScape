@@ -396,6 +396,16 @@ namespace DartScape.Client
             get { return _stepping; }
         }
 
+        /// <summary>How far through the current step the local player is, in 0..1.</summary>
+        /// <remarks>
+        /// Keyboard walking uses this to queue the next tile late in the current step, so the
+        /// path is continuous without flooding the server with a walk request every frame.
+        /// </remarks>
+        public double StepFraction
+        {
+            get { return _stepping ? _fraction : 1.0; }
+        }
+
         /// <summary>
         /// The server's view of the local player's x, or -1 when it is not known yet.
         /// </summary>
@@ -522,12 +532,35 @@ namespace DartScape.Client
             }
         }
 
-        /// <summary>Camera offset in tiles, adjusted by arrow keys / drag.</summary>
-        public int CameraOffsetX;
-        public int CameraOffsetY;
+        /// <summary>
+        /// Camera rotation in radians around the player. Zero is the axis-aligned original
+        /// view; Q and E turn it continuously, and the minimap and click projection both read
+        /// this one value so they can never disagree about which way the world faces.
+        /// </summary>
+        public double CameraAngle;
 
-        /// <summary>Camera rotation in quarter turns, 0..3. RuneScape's compass.</summary>
-        public int CameraRotation;
+        /// <summary>Zoom factor: 1.0 is 100%. Clamped to <see cref="MinZoom"/>..<see cref="MaxZoom"/>.</summary>
+        public double CameraZoom = 1.0;
+
+        public const double MinZoom = 0.70;
+        public const double MaxZoom = 1.60;
+
+        /// <summary>Clamps and applies a zoom step, keeping the value in the supported range.</summary>
+        public void AdjustZoom(double delta)
+        {
+            CameraZoom = ClampZoom(CameraZoom + delta);
+        }
+
+        /// <summary>Clamps a zoom factor to the range the renderer supports.</summary>
+        public static double ClampZoom(double zoom)
+        {
+            if (zoom < MinZoom) return MinZoom;
+            if (zoom > MaxZoom) return MaxZoom;
+            return zoom;
+        }
+
+        /// <summary>True when the client draws the frame-rate readout in the world view.</summary>
+        public bool ShowFps = true;
 
         /// <summary>Region base used to convert local map coordinates to world ones.</summary>
         public int BaseX = 3200;

@@ -282,9 +282,10 @@ namespace DartScape.Game.Data
                     NewAccount = created
                 };
 
+                string storedName = null;
                 if (File.Exists(characterPath))
                 {
-                    if (!ReadCharacter(player, characterPath))
+                    if (!ReadCharacter(player, characterPath, out storedName))
                     {
                         failure = AccountFailure.Unreadable;
                         return null;
@@ -299,6 +300,21 @@ namespace DartScape.Game.Data
                 IniConfig account = IniConfig.Load(accountPath);
                 player.Privilege = account.GetInt("account.privilege", 0);
                 _privileges[key] = player.Privilege;
+
+                // A character saved before case was preserved carries the old title-cased
+                // display name ("Dartpower"). On the next login with the player's own casing
+                // ("DartPower") rewrite the stored name so the display is corrected once and
+                // stays corrected even without a logout save.
+                if (storedName != null && !string.Equals(storedName, display, StringComparison.Ordinal))
+                {
+                    UpdateStoredDisplayName(characterPath, display);
+                }
+
+                if (!string.Equals(account.GetString("account.name", null), display, StringComparison.Ordinal))
+                {
+                    account.Set("account.name", display);
+                    account.Save();
+                }
 
                 return player;
             }
@@ -424,9 +440,12 @@ namespace DartScape.Game.Data
         /// <summary>
         /// Reads a saved character into <paramref name="player"/>.
         /// </summary>
+        /// <param name="storedName">The display name currently persisted in the file.</param>
         /// <returns><c>false</c> when the file is unreadable or damaged.</returns>
-        private bool ReadCharacter(Player player, string path)
+        private bool ReadCharacter(Player player, string path, out string storedName)
         {
+            storedName = null;
+
             if (!IsReadableFile(path))
             {
                 Log.Warning("Store", "Character file {0} could not be read; refusing to load it.", path);
@@ -437,7 +456,8 @@ namespace DartScape.Game.Data
 
             // A readable file without even the character's name is not a valid save. Refuse
             // it instead of loading defaults that the next logout would persist over it.
-            if (string.IsNullOrEmpty(file.GetString("character.name", null)))
+            storedName = file.GetString("character.name", null);
+            if (string.IsNullOrEmpty(storedName))
             {
                 Log.Warning("Store", "Character file {0} has no character record; refusing to load it.", path);
                 return false;
@@ -482,6 +502,30 @@ namespace DartScape.Game.Data
             RebuildEquipmentVisuals(player);
             player.AppearanceDirty = true;
             return true;
+        }
+
+        /// <summary>
+        /// Rewrites only the stored <c>character.name</c> when a save carries the old casing.
+        /// </summary>
+        /// <remarks>
+        /// The rest of the character is already loaded in memory and will be written by the
+        /// normal logout save; this small rewrite corrects the persisted label immediately.
+        /// </remarks>
+        private static void UpdateStoredDisplayName(string path, string display)
+        {
+            try
+            {
+                IniConfig file = IniConfig.Load(path);
+                file.Set("character.name", display);
+                if (file.Save())
+                {
+                    Log.Info("Store", "Updated stored display name to '{0}'.", display);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("Store", "Could not update stored display name in {0}: {1}", path, ex.Message);
+            }
         }
 
         private static void LoadContainer(ItemContainer container, IniConfig file, string prefix)

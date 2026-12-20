@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Threading;
 using System.Windows.Forms;
@@ -14,7 +16,7 @@ namespace DartScape.Client
     /// <para>
     /// The client accepts the same positional argument the launcher passes to the game:
     /// <c>--server host:port --name NAME --cache PATH</c>. Anything absent falls back to
-    /// <c>config.ini</c>, so a user can double-click the exe and still log in by typing.
+    /// <c>client-config.ini</c>, so a user can double-click the exe and still log in by typing.
     /// </para>
     /// <para>
     /// A single-instance guard prevents the classic double-launch, where a second copy
@@ -205,6 +207,25 @@ namespace DartScape.Client
                 world.MyIndex = 1;
                 world.ForceLocalPosition(startX, startY, 0);
 
+                // Camera overrides for rendering fixtures: DARTSCAPE_ANGLE is degrees clockwise
+                // from the default view, DARTSCAPE_ZOOM is the zoom factor. Without them the
+                // screenshot uses the default camera, which is what the smoke test expects.
+                string angleText = Environment.GetEnvironmentVariable("DARTSCAPE_ANGLE");
+                double angleDegrees;
+                if (!string.IsNullOrEmpty(angleText)
+                    && double.TryParse(angleText, NumberStyles.Float, CultureInfo.InvariantCulture, out angleDegrees))
+                {
+                    world.CameraAngle = WorldInteraction.WrapAngle(angleDegrees * Math.PI / 180.0);
+                }
+
+                string zoomText = Environment.GetEnvironmentVariable("DARTSCAPE_ZOOM");
+                double zoomFactor;
+                if (!string.IsNullOrEmpty(zoomText)
+                    && double.TryParse(zoomText, NumberStyles.Float, CultureInfo.InvariantCulture, out zoomFactor))
+                {
+                    world.CameraZoom = ClientWorld.ClampZoom(zoomFactor);
+                }
+
                 // A few NPCs at plausible offsets so the sorting and occlusion are exercised.
                 int[] offsets = { 3, -2, -4, 5, 2, 6, -3, 4 };
                 string[] names = { "Man", "Guard", "Chicken", "Goblin", "Farmer", "Woman", "Cow", "Guard" };
@@ -274,10 +295,37 @@ namespace DartScape.Client
                     framebuffer.FillRect(0, 0, GameWindow.CanvasWidth, GameWindow.CanvasHeight,
                         Framebuffer.Rgb(20, 26, 20));
 
+                    // Interface fixtures: DARTSCAPE_UI=options opens the Options tab,
+                    // =pause draws the game menu overlay, =menu draws a context menu.
+                    // DARTSCAPE_ACTION sets the hover action shown in the top bar.
+                    string ui = Environment.GetEnvironmentVariable("DARTSCAPE_UI") ?? string.Empty;
+                    string actionText = Environment.GetEnvironmentVariable("DARTSCAPE_ACTION");
+                    if (ui == "options") world.Tab = 5;
+
                     renderer.Draw(framebuffer, world, 0, 0, viewWidth, viewHeight, 0.5);
-                    renderer.DrawMinimap(framebuffer, world,
-                        viewWidth - 150, Hud.TopBarHeight + 6, 144);
-                    hud.Draw(framebuffer, world, GameWindow.CanvasWidth, GameWindow.CanvasHeight, null);
+                    LoginRect minimapBounds = Hud.MinimapBounds(viewWidth);
+                    renderer.DrawMinimap(framebuffer, world, minimapBounds.X, minimapBounds.Y, minimapBounds.Width);
+                    hud.Draw(framebuffer, world, GameWindow.CanvasWidth, GameWindow.CanvasHeight, null,
+                        string.IsNullOrEmpty(actionText) ? null : actionText);
+
+                    if (ui == "pause")
+                    {
+                        hud.DrawPause(framebuffer, GameWindow.CanvasWidth, GameWindow.CanvasHeight);
+                    }
+                    else if (ui == "menu")
+                    {
+                        var entries = new List<MenuEntry>
+                        {
+                            new MenuEntry { Text = "Talk-to Man", Kind = MenuKind.NpcAction },
+                            MenuEntry.Walk(startX + 1, startY),
+                            MenuEntry.Cancel()
+                        };
+
+                        ContextMenuGeometry geometry = hud.MeasureContextMenu(entries, 300, 140,
+                            GameWindow.CanvasWidth, GameWindow.CanvasHeight);
+                        hud.DrawContextMenu(framebuffer, entries, geometry, 320,
+                            140 + geometry.HeaderHeight + 4);
+                    }
 
                     framebuffer.SavePng(path);
                 }

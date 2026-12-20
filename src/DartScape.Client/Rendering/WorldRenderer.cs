@@ -22,11 +22,24 @@ namespace DartScape.Client.Rendering
     /// </para>
     /// </remarks>
     public sealed class WorldRenderer
-    {private readonly FontRenderer _text;
+    {
+        private readonly FontRenderer _text;
+
+        /// <summary>The projection used by the frame that was drawn last.</summary>
+        /// <remarks>
+        /// Clicks and hover use this exact projection instead of rebuilding the camera maths
+        /// in the input code. Two copies of the formula is how a click ends up one tile off
+        /// from the sprite it was aimed at after a rotation or zoom change.
+        /// </remarks>
+        public IsoProjection LastProjection { get; private set; }
+
+        private readonly List<VisibleTile> _visible = new List<VisibleTile>(1024);
+        private static readonly Comparison<VisibleTile> TileOrder = CompareTiles;
 
         public WorldRenderer(FontRenderer text)
         {
             _text = text;
+            LastProjection = IsoProjection.Create(0, 0, 1, 1, 0, 0, 0, 1);
         }
 
         /// <summary>Draws the scene.</summary>
@@ -45,59 +58,105 @@ namespace DartScape.Client.Rendering
 
             // The camera follows the SMOOTH position, not the tile: snapping it to whole tiles
             // makes the entire world lurch once per tick even when the player is drawn smoothly.
-            //
-            // The fractional part of the camera position becomes a pixel offset on the origin,
-            // while the projection itself works in whole tiles. Without this split the fraction
-            // cancels out inside ScreenX and the world still snaps.
-            double cameraX = world.MySmoothX + world.CameraOffsetX;
-            double cameraY = world.MySmoothY + world.CameraOffsetY;
+            // Its height comes from the same projection builder so the view never tilts when
+            // the camera turns: the player stays in the centre of the screen at any angle.
+            double cameraX = world.MySmoothX;
+            double cameraY = world.MySmoothY;
+            double scale = world.CameraZoom > 0 ? world.CameraZoom : 1.0;
 
-            double fracX = cameraX - Math.Floor(cameraX);
-            double fracY = cameraY - Math.Floor(cameraY);
-
-            int cameraTileX = (int)Math.Floor(cameraX);
-            int cameraTileY = (int)Math.Floor(cameraY);
-
-            double cameraHeight = Terrain.SmoothHeight(cameraX, cameraY);
-
-            var projection = new IsoProjection
-            {
-                OriginX = viewX + viewWidth / 2
-                          - (int)Math.Round((fracX - fracY) * IsoProjection.HalfWidth),
-                OriginY = viewY + viewHeight / 2
-                          - (int)Math.Round((fracX + fracY) * IsoProjection.HalfHeight)
-                          + (int)Math.Round(cameraHeight * IsoProjection.HeightStep),
-                CameraX = cameraTileX,
-                CameraY = cameraTileY,
-                Rotation = world.CameraRotation
-            };
+            IsoProjection projection = IsoProjection.Create(viewX, viewY, viewWidth, viewHeight,
+                cameraX, cameraY, world.CameraAngle, scale);
+            LastProjection = projection;
 
             List<EntityDrawable> entities = CollectEntities(world, interpolation);
 
-            // --- visible tile range -------------------------------------------
-            // A tile at view offset (vx, vy) lands at ((vx-vy)*HalfWidth, (vx+vy)*HalfHeight).
-            // Inverting that against the viewport half-extents gives the exact range worth
-            // walking, which at this size is about a tenth of a fixed radius.
-            int halfW = viewWidth / 2;
-            int halfH = viewHeight / 2;
+            // --- candidate tiles -------------------------------------------------
+            // With a continuous camera angle the view-space grid is no longer aligned with
+            // world tiles, so the old diagonal walk cannot be used. Instead every world tile
+            // in a square around the camera is projected and culled against the viewport, then
+            // sorted back-to-front by view depth. The radius is the exact worst-case extent
+            // of the visible half-extents under rotation, plus a margin for terrain that rises
+            // from below the bottom edge into view.
+            double halfWidthPx = IsoProjection.HalfWidth * scale;
+            double halfHeightPx = IsoProjection.HalfHeight * scale;
+            double aMax = (viewWidth / 2.0 + 2) / halfWidthPx;
+            double bMax = (viewHeight / 2.0 + 2) / halfHeightPx;
+            double diag = Math.Sqrt((aMax * aMax + bMax * bMax) * 0.5);
+            int radius = (int)Math.Ceiling(diag) + 12;
 
-            // Extra rows so tall terrain at the edge still has its walls drawn.
-            int spanA = halfW / IsoProjection.HalfWidth + 2;          // |vx - vy|
-            int spanB = halfH / IsoProjection.HalfHeight + 8;         // |vx + vy|
+            int camTileX = (int)Math.Floor(cameraX);
+            int camTileY = (int)Math.Floor(cameraY);
+            int viewRight = viewX + viewWidth;
+            int viewBottom = viewY + viewHeight;
 
-            // --- terrain pass, back to front ---------------------------------
-            for (int sum = -spanB; sum <= spanB; sum++)
+            _visible.Clear();
+
+            for (int ty = camTileY - radius; ty <= camTileY + radius; ty++)
             {
-                for (int vx = -spanA; vx <= spanA; vx++)
+                for (int tx = camTileX - radius; tx <= camTileX + radius; tx++)
                 {
-                    int vy = sum - vx;
-                    if (vy < -spanA || vy > spanA) continue;
+                    double h00 = Terrain.CornerHeight(tx, ty);
+                    double h10 = Terrain.CornerHeight(tx + 1, ty);
+                    double h01 = Terrain.CornerHeight(tx, ty + 1);
+                    double h11 = Terrain.CornerHeight(tx + 1, ty + 1);
 
-                    DrawTile(target, world, projection, vx, vy, entities);
+                    int x00, y00, x10, y10, x01, y01, x11, y11;
+                    projection.Project(tx, ty, h00, out x00, out y00);
+                    projection.Project(tx + 1, ty, h10, out x10, out y10);
+                    projection.Project(tx, ty + 1, h01, out x01, out y01);
+                    projection.Project(tx + 1, ty + 1, h11, out x11, out y11);
+
+                    int minX = Math.Min(Math.Min(x00, x10), Math.Min(x01, x11));
+                    int maxX = Math.Max(Math.Max(x00, x10), Math.Max(x01, x11));
+                    int minY = Math.Min(Math.Min(y00, y10), Math.Min(y01, y11));
+                    int maxY = Math.Max(Math.Max(y00, y10), Math.Max(y01, y11));
+
+                    if (maxX < viewX || minX > viewRight) continue;
+                    if (maxY < viewY || minY > viewBottom) continue;
+
+                    double vx, vy;
+                    projection.ToView(tx, ty, out vx, out vy);
+
+                    _visible.Add(new VisibleTile
+                    {
+                        X = tx,
+                        Y = ty,
+                        Depth = (vx - projection.CameraX) + (vy - projection.CameraY),
+                        X00 = x00, Y00 = y00, X10 = x10, Y10 = y10,
+                        X01 = x01, Y01 = y01, X11 = x11, Y11 = y11
+                    });
                 }
             }
 
+            _visible.Sort(TileOrder);
+
+            // --- terrain pass, back to front ---------------------------------
+            for (int i = 0; i < _visible.Count; i++)
+            {
+                DrawTile(target, world, projection, _visible[i], entities);
+            }
+
             target.ResetClip();
+        }
+
+        private static int CompareTiles(VisibleTile a, VisibleTile b)
+        {
+            int c = a.Depth.CompareTo(b.Depth);
+            if (c != 0) return c;
+
+            // Tiles on the same view diagonal never overlap on screen, so any stable order is
+            // visually identical; comparing coordinates keeps the sort deterministic.
+            c = a.X.CompareTo(b.X);
+            if (c != 0) return c;
+            return a.Y.CompareTo(b.Y);
+        }
+
+        /// <summary>A candidate tile with its already-projected corners.</summary>
+        private struct VisibleTile
+        {
+            public int X, Y;
+            public double Depth;
+            public int X00, Y00, X10, Y10, X01, Y01, X11, Y11;
         }
 
         /// <summary>Collects players and NPCs with their interpolated world position.</summary>
@@ -147,52 +206,26 @@ namespace DartScape.Client.Rendering
         }
 
         private void DrawTile(Framebuffer target, ClientWorld world, IsoProjection projection,
-            int vx, int vy, List<EntityDrawable> entities)
+            VisibleTile tile, List<EntityDrawable> entities)
         {
-            // The tile's own world coordinate, which is where its four corners meet.
-            double wx0, wy0;
-            IsoProjection.Unrotate(vx + projection.CameraX, vy + projection.CameraY,
-                projection.Rotation, out wx0, out wy0);
-
-            int tileX = (int)Math.Floor(wx0 + 0.5);
-            int tileY = (int)Math.Floor(wy0 + 0.5);
+            int tileX = tile.X;
+            int tileY = tile.Y;
 
             bool water = Terrain.IsWater(tileX, tileY);
 
-            // Four corner heights, shared with the neighbouring tiles by construction.
+            // Corner heights are recomputed here rather than carried in VisibleTile: the struct
+            // stays small, and the lookup is a cache hit in the terrain height grid.
             double h00 = Terrain.CornerHeight(tileX, tileY);
             double h10 = Terrain.CornerHeight(tileX + 1, tileY);
             double h01 = Terrain.CornerHeight(tileX, tileY + 1);
             double h11 = Terrain.CornerHeight(tileX + 1, tileY + 1);
 
-            // Screen positions of the four corners. Corner (x, y) is the back one.
-            // The loop walks offsets from the camera, but the projection wants absolute
-            // view-space coordinates, so the camera is added back here.
-            double avx = vx + projection.CameraX;
-            double avy = vy + projection.CameraY;
+            int x00 = tile.X00, y00 = tile.Y00;
+            int x10 = tile.X10, y10 = tile.Y10;
+            int x01 = tile.X01, y01 = tile.Y01;
+            int x11 = tile.X11, y11 = tile.Y11;
 
-            int x00 = projection.ScreenX(avx, avy);
-            int y00 = projection.ScreenY(avx, avy, h00);
-
-            int x10 = projection.ScreenX(avx + 1, avy);
-            int y10 = projection.ScreenY(avx + 1, avy, h10);
-
-            int x01 = projection.ScreenX(avx, avy + 1);
-            int y01 = projection.ScreenY(avx, avy + 1, h01);
-
-            int x11 = projection.ScreenX(avx + 1, avy + 1);
-            int y11 = projection.ScreenY(avx + 1, avy + 1, h11);
-
-            // Cull tiles entirely outside the viewport before any per-pixel work.
-            int minX = Math.Min(Math.Min(x00, x10), Math.Min(x01, x11));
-            int maxX = Math.Max(Math.Max(x00, x10), Math.Max(x01, x11));
-            int minY = Math.Min(Math.Min(y00, y10), Math.Min(y01, y11));
-            int maxY = Math.Max(Math.Max(y00, y10), Math.Max(y01, y11));
-
-            // The cull has to compare against the clipped viewport, not the whole buffer:
-            // the world view starts at (0,0) but the buffer is wider than it.
-            if (maxX < 0 || minX > target.Width) return;
-            if (maxY < 0 || minY > target.Height) return;
+            double scale = projection.Scale > 0 ? projection.Scale : 1.0;
 
             int baseColour = Terrain.ColourAt(tileX, tileY);
 
@@ -222,8 +255,8 @@ namespace DartScape.Client.Rendering
             // rather than a cliff — and Lumbridge is built almost entirely on one.
             //
             // The face is drawn from this tile's edge down to the neighbour's height, and it is
-            // drawn before the scenery so a tree at the bottom of the cliff is not covered.
-            DrawCliffFaces(target, projection, tileX, tileY, avx, avy,
+            // drawn before the scenery so a tree at the bottom of a cliff is not covered.
+            DrawCliffFaces(target, projection, tileX, tileY,
                 x00, y00, x10, y10, x01, y01, x11, y11);
 
             // --- scenery -------------------------------------------------------
@@ -235,21 +268,21 @@ namespace DartScape.Client.Rendering
                 switch (prop.Kind)
                 {
                     case PropKind.Wall:
-                        DrawWall(target, prop, tileX, tileY, x00, y00, x10, y10, x01, y01, x11, y11);
+                        DrawWall(target, prop, tileX, tileY, x00, y00, x10, y10, x01, y01, x11, y11, scale);
                         break;
 
                     case PropKind.Tree:
-                        DrawTree(target, centreX, centreY, tileX, tileY);
+                        DrawTree(target, centreX, centreY, tileX, tileY, scale);
                         break;
 
                     case PropKind.Rock:
-                        DrawBoulder(target, centreX, centreY, tileX, tileY);
+                        DrawBoulder(target, centreX, centreY, tileX, tileY, scale);
                         break;
                 }
             }
 
             // --- ground items --------------------------------------------------
-            DrawGroundItems(target, world, tileX, tileY, centreX, centreY);
+            DrawGroundItems(target, world, tileX, tileY, centreX, centreY, scale);
 
             // --- entities standing on this tile --------------------------------
             for (int i = 0; i < entities.Count; i++)
@@ -267,14 +300,16 @@ namespace DartScape.Client.Rendering
                 projection.Project(entity.WorldX, entity.WorldY,
                     Terrain.SmoothHeight(entity.WorldX, entity.WorldY), out ex, out ey);
 
-                if (entity.Player != null) DrawPlayer(target, entity.Player, ex, ey);
-                else DrawNpc(target, entity.Npc, ex, ey);
+                if (entity.Player != null) DrawPlayer(target, entity.Player, ex, ey, scale);
+                else DrawNpc(target, entity.Npc, ex, ey, scale);
 
                 // Record where it landed, so a click can hit the sprite rather than the tile
                 // under it. The sprite stands up from the tile, so on a slope its head is many
-                // pixels above the tile it belongs to and a tile-based test misses.
-                const int spriteWidth = 22;
-                const int spriteHeight = 52;
+                // pixels above the tile it belongs to and a tile-based test misses. The box
+                // scales with the sprite, otherwise hit-testing drifts off at non-default zoom.
+                int spriteWidth = (int)Math.Round(22 * scale);
+                int spriteHeight = (int)Math.Round(52 * scale);
+                int spriteFoot = (int)Math.Round(6 * scale);
 
                 world.AddHit(new ClientWorld.EntityHit
                 {
@@ -283,7 +318,7 @@ namespace DartScape.Client.Rendering
                     X = ex - spriteWidth / 2,
                     Y = ey - spriteHeight,
                     Width = spriteWidth,
-                    Height = spriteHeight + 6
+                    Height = spriteHeight + spriteFoot
                 });
             }
         }
@@ -303,7 +338,7 @@ namespace DartScape.Client.Rendering
         /// </para>
         /// </remarks>
         private void DrawCliffFaces(Framebuffer target, IsoProjection projection,
-            int tileX, int tileY, double avx, double avy,
+            int tileX, int tileY,
             int x00, int y00, int x10, int y10, int x01, int y01, int x11, int y11)
         {
             // Water has no cliffs of its own. The sea bed is not drawn, so a drop between two
@@ -313,43 +348,42 @@ namespace DartScape.Client.Rendering
 
             int floorColour = Terrain.ColourAt(tileX, tileY);
 
-            // West edge (x-1), south edge (y-1), east edge (x+1), north edge (y+1).
-            DrawCliffFace(target, projection, avx, avy, floorColour,
-                tileX - 1, tileY, 0, 0, 0, 1, x00, y00, x01, y01, -0.20);
+            // West edge (x-1), south edge (y-1), east edge (x+1), north edge (y+1). The bottom
+            // of each face is projected from the two shared corners at the neighbour's height,
+            // which stays correct for any camera angle and zoom.
+            int bax, bay, bbx, bby;
 
-            DrawCliffFace(target, projection, avx, avy, floorColour,
-                tileX, tileY - 1, 0, 0, 1, 0, x00, y00, x10, y10, -0.30);
+            projection.Project(tileX, tileY, Terrain.CornerHeight(tileX - 1, tileY), out bax, out bay);
+            projection.Project(tileX, tileY + 1, Terrain.CornerHeight(tileX - 1, tileY), out bbx, out bby);
+            DrawCliffFace(target, floorColour, x00, y00, x01, y01, bax, bay, bbx, bby, -0.20);
 
-            DrawCliffFace(target, projection, avx, avy, floorColour,
-                tileX + 1, tileY, 1, 0, 1, 1, x10, y10, x11, y11, -0.16);
+            projection.Project(tileX, tileY, Terrain.CornerHeight(tileX, tileY - 1), out bax, out bay);
+            projection.Project(tileX + 1, tileY, Terrain.CornerHeight(tileX, tileY - 1), out bbx, out bby);
+            DrawCliffFace(target, floorColour, x00, y00, x10, y10, bax, bay, bbx, bby, -0.30);
 
-            DrawCliffFace(target, projection, avx, avy, floorColour,
-                tileX, tileY + 1, 0, 1, 1, 1, x01, y01, x11, y11, -0.26);
+            projection.Project(tileX + 1, tileY, Terrain.CornerHeight(tileX + 1, tileY), out bax, out bay);
+            projection.Project(tileX + 1, tileY + 1, Terrain.CornerHeight(tileX + 1, tileY), out bbx, out bby);
+            DrawCliffFace(target, floorColour, x10, y10, x11, y11, bax, bay, bbx, bby, -0.16);
+
+            projection.Project(tileX, tileY + 1, Terrain.CornerHeight(tileX, tileY + 1), out bax, out bay);
+            projection.Project(tileX + 1, tileY + 1, Terrain.CornerHeight(tileX, tileY + 1), out bbx, out bby);
+            DrawCliffFace(target, floorColour, x01, y01, x11, y11, bax, bay, bbx, bby, -0.26);
         }
 
         /// <summary>
         /// Draws one cliff face, if the neighbour really is lower.
         /// </summary>
-        /// <param name="floorColour">Colour of the floor the cliff is cut through.</param>
-        /// <param name="offsetAX">View offset of the face's first corner from the tile origin.</param>
-        private void DrawCliffFace(Framebuffer target, IsoProjection projection, double avx, double avy,
-            int floorColour,
-            int neighbourX, int neighbourY,
-            int offsetAX, int offsetAY, int offsetBX, int offsetBY,
-            int ax, int ay, int bx, int by, double shade)
+        private void DrawCliffFace(Framebuffer target, int floorColour,
+            int ax, int ay, int bx, int by,
+            int bottomAX, int bottomAY, int bottomBX, int bottomBY, double shade)
         {
-            double neighbourHeight = Terrain.CornerHeight(neighbourX, neighbourY);
-
-            int bottomAY = projection.ScreenY(avx + offsetAX, avy + offsetAY, neighbourHeight);
-            int bottomBY = projection.ScreenY(avx + offsetBX, avy + offsetBY, neighbourHeight);
-
             // Nothing to draw when the neighbour is level with us or higher: its own face
             // handles the drop, and drawing here would double-shade the seam.
             if (bottomAY <= ay && bottomBY <= by) return;
 
             int colour = Terrain.CliffColour(floorColour, shade);
 
-            target.FillQuad(ax, ay, bx, by, bx, bottomBY, ax, bottomAY, colour);
+            target.FillQuad(ax, ay, bx, by, bottomBX, bottomBY, bottomAX, bottomAY, colour);
 
             // A darker line along the bottom edge separates the cliff from whatever is below
             // it. Without it two cliffs meeting at the same height merge into one shape.
@@ -373,7 +407,7 @@ namespace DartScape.Client.Rendering
         /// </para>
         /// </remarks>
         private void DrawWall(Framebuffer target, PropInfo prop, int tileX, int tileY,
-            int x00, int y00, int x10, int y10, int x01, int y01, int x11, int y11)
+            int x00, int y00, int x10, int y10, int x01, int y01, int x11, int y11, double scale)
         {
             // A wall standing in water is not a wall: it is a fence along a bank whose tile
             // happens to be water, or a bridge pier. Drawing it as masonry puts a grey slab in
@@ -384,7 +418,7 @@ namespace DartScape.Client.Rendering
 
             // Wall height in pixels. Low on purpose: without object models a tall slab reads as
             // a floating panel rather than masonry, and it hides the floor behind it.
-            const int wallPixels = 18;
+            int wallPixels = Math.Max(2, (int)Math.Round(18 * scale));
 
             int ax, ay, bx, by;
 
@@ -410,7 +444,7 @@ namespace DartScape.Client.Rendering
 
             // Top face, inset by a couple of pixels so the wall reads as having thickness. A
             // wall drawn as a single flat quad looks like a beam no matter how it is coloured.
-            const int thickness = 3;
+            int thickness = Math.Max(1, (int)Math.Round(3 * scale));
             int capColour = cap;
 
             target.FillQuad(ax, ay - wallPixels, bx, by - wallPixels,
@@ -467,59 +501,75 @@ namespace DartScape.Client.Rendering
         }
 
         private void DrawGroundItems(Framebuffer target, ClientWorld world,
-            int tileX, int tileY, int cx, int cy)
+            int tileX, int tileY, int cx, int cy, double scale)
         {
             for (int i = 0; i < world.GroundItems.Count; i++)
             {
                 ClientGroundItem item = world.GroundItems[i];
                 if (item.X != tileX || item.Y != tileY || item.Plane != world.MyPlane) continue;
 
-                target.FillDiamond(cx, cy + 2, 6, 3, Framebuffer.Argb(100, 0, 0, 0));
-                target.FillDiamond(cx, cy - 3, 5, 4, Framebuffer.Rgb(234, 198, 98));
+                target.FillDiamond(cx, cy + Scaled(2, scale), Scaled(6, scale), Scaled(3, scale),
+                    Framebuffer.Argb(100, 0, 0, 0));
+                target.FillDiamond(cx, cy - Scaled(3, scale), Scaled(5, scale), Scaled(4, scale),
+                    Framebuffer.Rgb(234, 198, 98));
 
                 if (item.Amount > 1)
                 {
-                    _text.Draw(target, item.Amount.ToString(), cx + 7, cy - 16, unchecked((int)0xFFFFFF00),
-                        FontRenderer.Size.Small);
+                    _text.Draw(target, item.Amount.ToString(), cx + Scaled(7, scale), cy - Scaled(16, scale),
+                        unchecked((int)0xFFFFFF00), FontRenderer.Size.Small);
                 }
             }
+        }
+
+        private static int Scaled(int pixels, double scale)
+        {
+            return (int)Math.Round(pixels * scale);
         }
 
         /// <summary>
         /// A tree with a layered canopy, drawn so it reads as a volume rather than a stamp.
         /// </summary>
-        private void DrawTree(Framebuffer target, int cx, int cy, int tileX, int tileY)
+        private void DrawTree(Framebuffer target, int cx, int cy, int tileX, int tileY, double scale)
         {
             int variation = (tileX * 7 + tileY * 13) & 3;
-            int trunkHeight = 18 + variation * 4;
-            int canopyWidth = 17 + variation * 2;
+            int trunkHeight = Scaled(18 + variation * 4, scale);
+            int canopyWidth = Math.Max(2, Scaled(17 + variation * 2, scale));
 
-            target.FillDiamond(cx, cy + 1, 11, 5, Framebuffer.Argb(95, 0, 0, 0));
+            target.FillDiamond(cx, cy + Scaled(1, scale), Scaled(11, scale), Scaled(5, scale),
+                Framebuffer.Argb(95, 0, 0, 0));
 
             // Trunk with a lit left edge.
             int trunkTop = cy - trunkHeight;
-            target.FillRect(cx - 3, trunkTop, 6, trunkHeight, Framebuffer.Rgb(76, 54, 32));
-            target.FillRect(cx - 3, trunkTop, 2, trunkHeight, Framebuffer.Rgb(98, 72, 44));
+            int trunkWidth = Math.Max(2, Scaled(6, scale));
+            target.FillRect(cx - trunkWidth / 2, trunkTop, trunkWidth, trunkHeight, Framebuffer.Rgb(76, 54, 32));
+            target.FillRect(cx - trunkWidth / 2, trunkTop, Math.Max(1, Scaled(2, scale)), trunkHeight,
+                Framebuffer.Rgb(98, 72, 44));
 
             // Canopy: three overlapping masses, lightest at the top left.
-            target.FillDiamond(cx, trunkTop - 2, canopyWidth, canopyWidth / 2 + 2, Framebuffer.Rgb(40, 72, 36));
-            target.FillDiamond(cx - 2, trunkTop - 9, canopyWidth - 3, canopyWidth / 2, Framebuffer.Rgb(52, 92, 46));
-            target.FillDiamond(cx - 3, trunkTop - 15, canopyWidth - 8, canopyWidth / 3 + 1, Framebuffer.Rgb(66, 112, 56));
+            target.FillDiamond(cx, trunkTop - Scaled(2, scale), canopyWidth, canopyWidth / 2 + Scaled(2, scale),
+                Framebuffer.Rgb(40, 72, 36));
+            target.FillDiamond(cx - Scaled(2, scale), trunkTop - Scaled(9, scale), Math.Max(2, canopyWidth - Scaled(3, scale)),
+                Math.Max(1, canopyWidth / 2), Framebuffer.Rgb(52, 92, 46));
+            target.FillDiamond(cx - Scaled(3, scale), trunkTop - Scaled(15, scale), Math.Max(2, canopyWidth - Scaled(8, scale)),
+                Math.Max(1, canopyWidth / 3 + 1), Framebuffer.Rgb(66, 112, 56));
         }
 
-        private void DrawBoulder(Framebuffer target, int cx, int cy, int tileX, int tileY)
+        private void DrawBoulder(Framebuffer target, int cx, int cy, int tileX, int tileY, double scale)
         {
             int variation = (tileX * 5 + tileY * 11) & 3;
-            int size = 8 + variation * 2;
+            int size = Math.Max(2, Scaled(8 + variation * 2, scale));
 
-            target.FillDiamond(cx, cy + 1, size + 3, 4, Framebuffer.Argb(100, 0, 0, 0));
-            target.FillDiamond(cx, cy - size / 2, size, size / 2 + 3, Framebuffer.Rgb(100, 100, 106));
-            target.FillDiamond(cx - 2, cy - size / 2 - 3, size - 3, size / 3, Framebuffer.Rgb(134, 134, 140));
+            target.FillDiamond(cx, cy + Scaled(1, scale), size + Scaled(3, scale), Scaled(4, scale),
+                Framebuffer.Argb(100, 0, 0, 0));
+            target.FillDiamond(cx, cy - size / 2, size, Math.Max(1, size / 2 + Scaled(3, scale)),
+                Framebuffer.Rgb(100, 100, 106));
+            target.FillDiamond(cx - Scaled(2, scale), cy - size / 2 - Scaled(3, scale),
+                Math.Max(1, size - Scaled(3, scale)), Math.Max(1, size / 3), Framebuffer.Rgb(134, 134, 140));
         }
 
-        private void DrawPlayer(Framebuffer target, ClientPlayer player, int cx, int cy)
+        private void DrawPlayer(Framebuffer target, ClientPlayer player, int cx, int cy, double scale)
         {
-            DrawHumanoid(target, cx, cy, player.Colours, player.EquipmentIds, player.Skulled, player.IsLocal);
+            DrawHumanoid(target, cx, cy, player.Colours, player.EquipmentIds, player.Skulled, player.IsLocal, scale);
 
             string label = player.Name;
             if (player.CombatLevel > 0) label = player.Name + " (" + player.CombatLevel + ")";
@@ -528,28 +578,28 @@ namespace DartScape.Client.Rendering
                 : player.Privilege == 1 ? unchecked((int)0xFF7BE07B)
                 : unchecked((int)0xFFFFFFFF);
 
-            _text.DrawCentred(target, label, cx - 70, cy - 78, 140, labelColour, FontRenderer.Size.Small);
+            _text.DrawCentred(target, label, cx - 70, cy - Scaled(78, scale), 140, labelColour, FontRenderer.Size.Small);
 
-            DrawOverhead(target, player.OverheadText, player.OverheadUntilMs, cx, cy - 94);
-            DrawHitBar(target, player.Hitpoints, player.MaxHitpoints, player.DamageToShow, cx, cy - 64);
+            DrawOverhead(target, player.OverheadText, player.OverheadUntilMs, cx, cy - Scaled(94, scale));
+            DrawHitBar(target, player.Hitpoints, player.MaxHitpoints, player.DamageToShow, cx, cy - Scaled(64, scale));
         }
 
-        private void DrawNpc(Framebuffer target, ClientNpc npc, int cx, int cy)
+        private void DrawNpc(Framebuffer target, ClientNpc npc, int cx, int cy, double scale)
         {
             int body = npc.CombatLevel <= 0 ? Framebuffer.Rgb(150, 160, 170)
                 : npc.CombatLevel < 20 ? Framebuffer.Rgb(126, 168, 112)
                 : npc.CombatLevel < 60 ? Framebuffer.Rgb(190, 160, 92)
                 : Framebuffer.Rgb(190, 96, 84);
 
-            DrawHumanoid(target, cx, cy, null, null, false, false, body);
+            DrawHumanoid(target, cx, cy, null, null, false, false, scale, body);
 
             string label = npc.Name;
             if (npc.CombatLevel > 0) label = npc.Name + " (" + npc.CombatLevel + ")";
 
-            _text.DrawCentred(target, label, cx - 70, cy - 78, 140, unchecked((int)0xFFFFFF66), FontRenderer.Size.Small);
+            _text.DrawCentred(target, label, cx - 70, cy - Scaled(78, scale), 140, unchecked((int)0xFFFFFF66), FontRenderer.Size.Small);
 
-            DrawOverhead(target, npc.OverheadText, npc.OverheadUntilMs, cx, cy - 94);
-            DrawHitBar(target, npc.Hitpoints, npc.MaxHitpoints, npc.DamageToShow, cx, cy - 64);
+            DrawOverhead(target, npc.OverheadText, npc.OverheadUntilMs, cx, cy - Scaled(94, scale));
+            DrawHitBar(target, npc.Hitpoints, npc.MaxHitpoints, npc.DamageToShow, cx, cy - Scaled(64, scale));
         }
 
         /// <summary>
@@ -561,54 +611,69 @@ namespace DartScape.Client.Rendering
         /// The shape is deliberately chunky so it reads at a glance in a crowded scene.
         /// </remarks>
         private void DrawHumanoid(Framebuffer target, int cx, int baseY, int[] colours, int[] equipment,
-            bool skulled, bool isLocal, int? overrideBody = null)
+            bool skulled, bool isLocal, double scale, int? overrideBody = null)
         {
-            const int height = 46;
-            const int bodyWidth = 16;
-            const int headRadius = 6;
+            int height = Scaled(46, scale);
+            int bodyWidth = Math.Max(4, Scaled(16, scale));
+            int headRadius = Math.Max(2, Scaled(6, scale));
 
             int top = baseY - height;
 
-            target.FillDiamond(cx, baseY, 9, 4, Framebuffer.Argb(105, 0, 0, 0));
+            target.FillDiamond(cx, baseY, Scaled(9, scale), Scaled(4, scale), Framebuffer.Argb(105, 0, 0, 0));
 
             int torso = overrideBody ?? (colours != null ? Palette.Part(Palette.Torso, colours[1]) : Framebuffer.Rgb(92, 112, 152));
             int legs = overrideBody ?? (colours != null ? Palette.Part(Palette.Legs, colours[2]) : Framebuffer.Rgb(68, 68, 88));
             int skin = colours != null ? Palette.Part(Palette.Skin, colours[4]) : Framebuffer.Rgb(226, 188, 150);
             int hair = colours != null ? Palette.Part(Palette.Hair, colours[0]) : Framebuffer.Rgb(82, 56, 36);
 
+            int legHeight = Math.Max(2, Scaled(16, scale));
+            int legWidth = Math.Max(1, Scaled(5, scale));
+            int legOffset = Math.Max(1, Scaled(6, scale));
+            int legGap = Math.Max(1, Scaled(2, scale));
+
             // Legs, with a dark seam between them.
-            target.FillRect(cx - 6, top + height - 16, 5, 16, legs);
-            target.FillRect(cx + 1, top + height - 16, 5, 16, legs);
-            target.FillRect(cx - 1, top + height - 16, 2, 16, Terrain.Shade(legs, -0.38));
+            target.FillRect(cx - legOffset, top + height - legHeight, legWidth, legHeight, legs);
+            target.FillRect(cx + legOffset - legWidth + 1, top + height - legHeight, legWidth, legHeight, legs);
+            target.FillRect(cx - legGap / 2, top + height - legHeight, legGap, legHeight, Terrain.Shade(legs, -0.38));
 
             // Torso, with a darker right side so it reads as a cylinder.
-            target.FillRect(cx - bodyWidth / 2, top + 15, bodyWidth, 21, torso);
-            target.FillRect(cx + bodyWidth / 2 - 5, top + 15, 5, 21, Terrain.Shade(torso, -0.24));
+            int torsoTop = top + Scaled(15, scale);
+            int torsoHeight = Math.Max(4, Scaled(21, scale));
+            int torsoShade = Math.Max(1, Scaled(5, scale));
+            target.FillRect(cx - bodyWidth / 2, torsoTop, bodyWidth, torsoHeight, torso);
+            target.FillRect(cx + bodyWidth / 2 - torsoShade, torsoTop, torsoShade, torsoHeight, Terrain.Shade(torso, -0.24));
 
             // Arms.
-            target.FillRect(cx - bodyWidth / 2 - 4, top + 16, 4, 15, skin);
-            target.FillRect(cx + bodyWidth / 2, top + 16, 4, 15, Terrain.Shade(skin, -0.16));
+            int armWidth = Math.Max(1, Scaled(4, scale));
+            int armHeight = Math.Max(2, Scaled(15, scale));
+            target.FillRect(cx - bodyWidth / 2 - armWidth, torsoTop + 1, armWidth, armHeight, skin);
+            target.FillRect(cx + bodyWidth / 2, torsoTop + 1, armWidth, armHeight, Terrain.Shade(skin, -0.16));
 
             // Head and hair.
-            target.FillCircle(cx, top + 8, headRadius, skin);
-            target.FillRect(cx - headRadius, top + 2, headRadius * 2, 5, hair);
+            target.FillCircle(cx, top + Scaled(8, scale), headRadius, skin);
+            target.FillRect(cx - headRadius, top + Scaled(2, scale), headRadius * 2, Math.Max(1, Scaled(5, scale)), hair);
 
             // Weapon at the right hand.
             if (equipment != null && equipment.Length > 3 && equipment[3] > 0)
             {
-                target.FillRect(cx + bodyWidth / 2 + 3, top + 3, 2, 24, Framebuffer.Rgb(198, 204, 214));
-                target.FillRect(cx + bodyWidth / 2 + 2, top + 22, 4, 3, Framebuffer.Rgb(118, 88, 48));
+                target.FillRect(cx + bodyWidth / 2 + Scaled(3, scale), top + Scaled(3, scale),
+                    Math.Max(1, Scaled(2, scale)), Math.Max(3, Scaled(24, scale)), Framebuffer.Rgb(198, 204, 214));
+                target.FillRect(cx + bodyWidth / 2 + Scaled(2, scale), top + Scaled(22, scale),
+                    Math.Max(2, Scaled(4, scale)), Math.Max(1, Scaled(3, scale)), Framebuffer.Rgb(118, 88, 48));
             }
 
             if (skulled)
             {
-                target.FillRect(cx - 4, top + 5, 3, 3, Framebuffer.Rgb(222, 44, 44));
-                target.FillRect(cx + 2, top + 5, 3, 3, Framebuffer.Rgb(222, 44, 44));
+                target.FillRect(cx - Scaled(4, scale), top + Scaled(5, scale), Math.Max(1, Scaled(3, scale)),
+                    Math.Max(1, Scaled(3, scale)), Framebuffer.Rgb(222, 44, 44));
+                target.FillRect(cx + Scaled(2, scale), top + Scaled(5, scale), Math.Max(1, Scaled(3, scale)),
+                    Math.Max(1, Scaled(3, scale)), Framebuffer.Rgb(222, 44, 44));
             }
 
             if (isLocal)
             {
-                target.FillDiamond(cx, baseY + 1, 8, 3, Framebuffer.Argb(150, 255, 232, 120));
+                target.FillDiamond(cx, baseY + Scaled(1, scale), Scaled(8, scale), Scaled(3, scale),
+                    Framebuffer.Argb(150, 255, 232, 120));
             }
         }
 
@@ -654,12 +719,13 @@ namespace DartScape.Client.Rendering
         {
             if (world == null) return;
 
-            int pixelsPerTile = Math.Max(1, size / 72);
+            int pixelsPerTile = MinimapTileSize(size);
             int radius = size / 2 / pixelsPerTile;
 
             target.FillRect(x, y, size, size, Framebuffer.Rgb(16, 22, 16));
 
             int centre = size / 2;
+            double angle = world.CameraAngle;
 
             for (int dy = -radius; dy <= radius; dy++)
             {
@@ -671,7 +737,7 @@ namespace DartScape.Client.Rendering
                     // to Unrotate(My) and left the player on the wrong tile whenever the
                     // camera was rotated.
                     double wx, wy;
-                    IsoProjection.Unrotate(dx, dy, world.CameraRotation, out wx, out wy);
+                    IsoProjection.Unrotate(dx, dy, angle, out wx, out wy);
 
                     int tileX = world.MyX + (int)Math.Round(wx);
                     int tileY = world.MyY + (int)Math.Round(wy);
@@ -686,18 +752,16 @@ namespace DartScape.Client.Rendering
                 }
             }
 
-            // NPCs. The dots must go through the same rotation as the terrain: the terrain
-            // maps a map offset back to world space with Unrotate, so a world offset maps to
-            // the screen with the inverse (Rotate). Raw dx/dy put every dot in the wrong place
-            // whenever CameraRotation was non-zero.
+            // NPCs. The dots go through the same rotation as the terrain: the terrain maps a
+            // map offset back to world space with Unrotate, so a world offset maps to the
+            // screen with the inverse (Rotate).
             for (int i = 0; i < world.Npcs.Length; i++)
             {
                 ClientNpc npc = world.Npcs[i];
                 if (npc == null || npc.Plane != world.MyPlane) continue;
 
                 int mapDx, mapDy;
-                RotateForMinimap(npc.X - world.MyX, npc.Y - world.MyY, world.CameraRotation,
-                    out mapDx, out mapDy);
+                RotateForMinimap(npc.X - world.MyX, npc.Y - world.MyY, angle, out mapDx, out mapDy);
                 if (Math.Abs(mapDx) > radius || Math.Abs(mapDy) > radius) continue;
 
                 target.FillRect(x + centre + mapDx * pixelsPerTile - 1, y + centre + mapDy * pixelsPerTile - 1,
@@ -711,8 +775,7 @@ namespace DartScape.Client.Rendering
                 if (player == null || player.IsLocal || player.Plane != world.MyPlane) continue;
 
                 int mapDx, mapDy;
-                RotateForMinimap(player.X - world.MyX, player.Y - world.MyY, world.CameraRotation,
-                    out mapDx, out mapDy);
+                RotateForMinimap(player.X - world.MyX, player.Y - world.MyY, angle, out mapDx, out mapDy);
                 if (Math.Abs(mapDx) > radius || Math.Abs(mapDy) > radius) continue;
 
                 target.FillRect(x + centre + mapDx * pixelsPerTile - 1, y + centre + mapDy * pixelsPerTile - 1,
@@ -722,26 +785,62 @@ namespace DartScape.Client.Rendering
             // The local player, always dead centre.
             target.FillRect(x + centre - 2, y + centre - 2, 4, 4, Framebuffer.Rgb(255, 255, 255));
 
-            // Compass: N points where the world's north is on screen after rotation.
-            int nx = 0, ny = -1;
-            for (int r = 0; r < (world.CameraRotation & 3); r++)
-            {
-                int tx = -ny;
-                ny = nx;
-                nx = tx;
-            }
+            // Compass: the world's north direction in map space. It must use the same Rotate
+            // as the dots above, otherwise the letter points opposite to the map it sits on
+            // after a rotation.
+            double nvx, nvy;
+            IsoProjection.Rotate(0, -1, angle, out nvx, out nvy);
+            int nx = (int)Math.Round(nvx * (centre - 10));
+            int ny = (int)Math.Round(nvy * (centre - 10));
 
-            _text.DrawCentred(target, "N", x + centre + nx * (centre - 8) - 6, y + centre + ny * (centre - 8) - 6,
+            _text.DrawCentred(target, "N", x + centre + nx - 6, y + centre + ny - 6,
                 12, unchecked((int)0xFFFFFFFF), FontRenderer.Size.Small);
 
             target.DrawRect(x, y, size, size, Framebuffer.Rgb(170, 160, 120));
         }
 
+        /// <summary>Pixels per tile in the minimap of the given size.</summary>
+        public static int MinimapTileSize(int size)
+        {
+            return Math.Max(1, size / 72);
+        }
+
+        /// <summary>
+        /// Converts a point inside the minimap rectangle to the world tile shown there.
+        /// </summary>
+        /// <remarks>
+        /// The inverse of <see cref="DrawMinimap"/>: map offsets are rotated into world space
+        /// with the camera angle, exactly like the terrain cells. Sharing the mapping means a
+        /// click on the map always walks where the map shows, at any camera angle.
+        /// </remarks>
+        public static bool MinimapToTile(ClientWorld world, int x, int y, int size,
+            int pointX, int pointY, out int tileX, out int tileY)
+        {
+            tileX = 0;
+            tileY = 0;
+
+            if (world == null) return false;
+            if (pointX < x || pointY < y || pointX >= x + size || pointY >= y + size) return false;
+
+            int pixelsPerTile = MinimapTileSize(size);
+            int centre = size / 2;
+
+            int mapDx = (int)Math.Floor((pointX - x - centre) / (double)pixelsPerTile);
+            int mapDy = (int)Math.Floor((pointY - y - centre) / (double)pixelsPerTile);
+
+            double wx, wy;
+            IsoProjection.Unrotate(mapDx, mapDy, world.CameraAngle, out wx, out wy);
+
+            tileX = world.MyX + (int)Math.Round(wx);
+            tileY = world.MyY + (int)Math.Round(wy);
+            return true;
+        }
+
         /// <summary>Rotates a world-space offset into a minimap pixel-tile offset.</summary>
-        private static void RotateForMinimap(int worldDx, int worldDy, int rotation, out int mapDx, out int mapDy)
+        private static void RotateForMinimap(int worldDx, int worldDy, double angle, out int mapDx, out int mapDy)
         {
             double rx, ry;
-            IsoProjection.Rotate(worldDx, worldDy, rotation, out rx, out ry);
+            IsoProjection.Rotate(worldDx, worldDy, angle, out rx, out ry);
             mapDx = (int)Math.Round(rx);
             mapDy = (int)Math.Round(ry);
         }

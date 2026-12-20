@@ -58,9 +58,12 @@ namespace DartScape.Tests
         CacheTests.Run();
         InteractionTests.Run();
                 ServerFixTests.Run();
+                SessionLivenessTests.Run();
                 InfrastructureTests.Run();
                 LauncherTests.Run();
                 WebTests.Run();
+                ConfigAndNameTests.Run();
+                ClientControlTests.Run();
 
                 if (cachePath != null)
                 {

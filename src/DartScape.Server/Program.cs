@@ -175,7 +175,7 @@ namespace DartScape.Server
             Log.Info("Server", "Listening on {0}:{1}.", Config.Bind, Config.Port);
 
             // The admin token goes to the console only. Log.Info reaches the log file and
-            // the admin log ring buffer, which config.example.ini, DEPLOYMENT.md and
+            // the admin log ring buffer, which server-config.example.ini, DEPLOYMENT.md and
             // WEB-API.md all say must never contain it.
             Console.WriteLine("Admin token: " + Config.AdminToken);
 

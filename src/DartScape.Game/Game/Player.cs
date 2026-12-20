@@ -64,7 +64,7 @@ namespace DartScape.Game
 
         // -- identity ---------------------------------------------------------
 
-        /// <summary>Display name, already normalised for display.</summary>
+        /// <summary>Display name as the player typed it (trimmed, case preserved).</summary>
         public string Name = "";
 
         /// <summary>Lowercase name used for lookups and file names.</summary>

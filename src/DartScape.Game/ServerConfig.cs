@@ -8,7 +8,7 @@ using DartScape.Core.Diagnostics;
 namespace DartScape.Game
 {
     /// <summary>
-    /// Typed view over <c>config.ini</c>.
+    /// Typed view over <c>server-config.ini</c>.
     /// </summary>
     /// <remarks>
     /// Every value has a compiled-in default, so a missing or half-edited file can
@@ -44,8 +44,26 @@ namespace DartScape.Game
         /// <summary>Server tick length in milliseconds. 600 ms is the 317 standard.</summary>
         public int TickMs = 600;
 
-        /// <summary>Disconnect a connection that sends nothing for this long.</summary>
-        public int IdleTimeoutMs = 30000;
+        /// <summary>Default deadline for a completely silent connection, in milliseconds.</summary>
+        /// <remarks>
+        /// Five minutes, not thirty seconds: a player who stands still used to be dropped
+        /// after 30 s because the read timeout was treated as a disconnect. The client now
+        /// sends a zero-length activity packet every ten seconds, so a live session never
+        /// approaches this deadline; it exists to reap half-open sockets and suspended
+        /// clients.
+        /// </remarks>
+        public const int DefaultIdleTimeoutMs = 300000;
+
+        /// <summary>Lower bound for <see cref="IdleTimeoutMs"/> accepted from config.</summary>
+        /// <remarks>
+        /// An old config.ini still says 30000. Even with a ten-second keep-alive, two lost
+        /// packets would then drop a healthy player, so short deadlines are clamped rather
+        /// than honoured.
+        /// </remarks>
+        public const int MinIdleTimeoutMs = 60000;
+
+        /// <summary>Disconnect a connection that sends no packets for this long.</summary>
+        public int IdleTimeoutMs = DefaultIdleTimeoutMs;
 
         /// <summary>How long a login may sit half-finished before it is dropped.</summary>
         public int LoginTimeoutMs = 10000;
@@ -142,13 +160,26 @@ namespace DartScape.Game
         private IniConfig _ini;
 
         /// <summary>
-        /// Loads <c>config.ini</c> from <paramref name="baseDir"/>, creating it with
+        /// Loads <c>server-config.ini</c> from <paramref name="baseDir"/>, creating it with
         /// defaults when absent, and applies every recognised key.
         /// </summary>
+        /// <remarks>
+        /// Older deployments only have <c>config.ini</c>. When the new file is absent but the
+        /// legacy one exists, read the legacy file (with a warning) so upgrading binaries
+        /// without running the build script does not silently reset ports and the admin token.
+        /// </remarks>
         public static ServerConfig Load(string baseDir)
         {
             var config = new ServerConfig();
-            string path = Path.Combine(baseDir, "config.ini");
+            string path = Path.Combine(baseDir, "server-config.ini");
+            string legacyPath = Path.Combine(baseDir, "config.ini");
+
+            if (!File.Exists(path) && File.Exists(legacyPath))
+            {
+                Log.Warning("Config", "server-config.ini not found; using legacy config.ini. Rename it to server-config.ini.");
+                path = legacyPath;
+            }
+
             config.ConfigPath = path;
 
             config._ini = IniConfig.Load(path, Defaults());
@@ -175,6 +206,10 @@ namespace DartScape.Game
                 { "server.members", "false" },
                 { "server.maxPlayers", "2000" },
                 { "server.tickMs", "600" },
+                { "server.idleTimeoutMs", "300000" },
+                { "server.loginTimeoutMs", "10000" },
+                { "server.loginThrottleMs", "1500" },
+                { "server.maxChatLength", "80" },
                 { "server.publicHost", "rune.dartpower.xyz" },
                 { "server.cacheDir", "cache" },
                 { "server.dataDir", "data" },
@@ -249,6 +284,8 @@ namespace DartScape.Game
             if (MaxPlayers < 1) MaxPlayers = 1;
             if (ExperienceRate <= 0) ExperienceRate = 1.0;
             if (MaxChatLength < 10) MaxChatLength = 80;
+            if (IdleTimeoutMs < MinIdleTimeoutMs) IdleTimeoutMs = MinIdleTimeoutMs;
+            if (LoginTimeoutMs < 1000) LoginTimeoutMs = 1000;
         }
 
         private static LogLevel ParseLevel(string text)
